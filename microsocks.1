@@ -32,6 +32,19 @@ calling
 as most other programs do these days.
 Another plus is ease-of-use: no config file necessary, everything can be done
 from the command line and doesn't even need any parameters for quick setup.
+.Pp
+Both TCP CONNECT and UDP ASSOCIATE are supported for IPv4, IPv6 and domain-name
+destinations. UDP fragmentation is not supported; fragmented SOCKS5 datagrams
+are dropped.
+.Pp
+Each UDP association listens on an ephemeral UDP port on the local address of
+its TCP control connection. The firewall must allow these ports from clients;
+allowing only UDP port 1080 is not sufficient. UDP clients must use the same
+source IP as the TCP connection. A requested nonzero source port is enforced;
+otherwise the source port is learned from the first valid forwarded datagram.
+The association ends when the TCP control connection closes or the idle timeout
+expires. Replies are accepted only from the 256 most recently contacted
+destination endpoints.
 .Sh OPTIONS
 The following options are supported by
 .Nm :

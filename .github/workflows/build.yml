@@ -1,0 +1,57 @@
+name: Build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends build-essential llvm
+
+      - name: Install Zig 0.13.0
+        run: |
+          curl --fail --location --retry 3 \
+            https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz \
+            --output "$RUNNER_TEMP/zig.tar.xz"
+          echo "d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" --strip-components=1 --directory "$RUNNER_TEMP/zig"
+          echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
+
+      - name: Test TCP and UDP
+        run: |
+          make test
+          make test-backpressure
+
+      - name: Build static ARMv7 soft-float executable
+        run: |
+          make arm
+          llvm-strip build/microsocks-armv7-musleabi
+          file build/microsocks-armv7-musleabi
+          readelf -A build/microsocks-armv7-musleabi
+          cd build
+          sha256sum microsocks-armv7-musleabi > SHA256SUMS
+
+      - name: Upload ARMv7 artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: microsocks-router-armv7-musleabi
+          path: |
+            build/microsocks-armv7-musleabi
+            build/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30

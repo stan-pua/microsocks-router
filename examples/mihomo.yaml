@@ -1,0 +1,15 @@
+mixed-port: 7890
+allow-lan: false
+mode: rule
+
+proxies:
+  - name: router
+    type: socks5
+    server: 192.168.1.1
+    port: 1080
+    username: router
+    password: change-me
+    udp: true
+
+rules:
+  - MATCH,router

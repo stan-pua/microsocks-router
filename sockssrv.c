@@ -22,8 +22,8 @@
 */
 
 #define _GNU_SOURCE
-#include <unistd.h>
 #define _POSIX_C_SOURCE 200809L
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -35,6 +35,7 @@
 #include <limits.h>
 #include "server.h"
 #include "sblist.h"
+#include "udp.h"
 
 /* timeout in microseconds on resource exhaustion to prevent excessive
    cpu usage. */
@@ -47,8 +48,10 @@
 #define MIN(x, y) ((x) < (y) ? (x) : (y))
 #endif
 
+#ifndef THREAD_STACK_SIZE
 #ifdef PTHREAD_STACK_MIN
-#define THREAD_STACK_SIZE MAX(16*1024, PTHREAD_STACK_MIN)
+/* UDP domain resolution needs more headroom on musl/ARM than TCP alone. */
+#define THREAD_STACK_SIZE MAX(32*1024, PTHREAD_STACK_MIN)
 #else
 #define THREAD_STACK_SIZE 64*1024
 #endif
@@ -62,6 +65,7 @@
 #elif defined(__OpenBSD__) && defined(__clang__)
 #undef THREAD_STACK_SIZE
 #define THREAD_STACK_SIZE 32*1024
+#endif
 #endif
 
 static int quiet, timeout;
@@ -314,13 +318,53 @@ static enum errorcode check_credentials(unsigned char* buf, size_t n) {
 	return EC_NOT_ALLOWED;
 }
 
+static int recv_exact(int fd, unsigned char *buf, size_t n) {
+	while(n) {
+		ssize_t got = recv(fd, buf, n, 0);
+		if(got < 0 && errno == EINTR) continue;
+		if(got <= 0) return -1;
+		buf += got;
+		n -= got;
+	}
+	return 0;
+}
+
+/* TCP can split or combine SOCKS messages; leave application payload unread. */
+static ssize_t recv_handshake(struct thread *t, unsigned char *buf) {
+	int fd = t->client.fd;
+	size_t n = t->state == SS_3_AUTHED ? 4 : 2;
+	if(recv_exact(fd, buf, n)) return -1;
+	if(t->state == SS_1_CONNECTED) {
+		if(recv_exact(fd, buf+n, buf[1])) return -1;
+		return n + buf[1];
+	}
+	if(t->state == SS_2_NEED_AUTH) {
+		if(recv_exact(fd, buf+n, buf[1]+1)) return -1;
+		n += buf[1]+1;
+		if(recv_exact(fd, buf+n, buf[n-1])) return -1;
+		return n + buf[n-1];
+	}
+	size_t tail;
+	switch(buf[3]) {
+		case 1: tail = 6; break;
+		case 4: tail = 18; break;
+		case 3:
+			if(recv_exact(fd, buf+n, 1)) return -1;
+			tail = buf[n++] + 2;
+			break;
+		default: return n;
+	}
+	if(recv_exact(fd, buf+n, tail)) return -1;
+	return n + tail;
+}
+
 static int handshake(struct thread *t) {
 	unsigned char buf[1024];
 	ssize_t n;
 	int ret;
 	enum authmethod am;
 	t->state = SS_1_CONNECTED;
-	while((n = recv(t->client.fd, buf, sizeof buf, 0)) > 0) {
+	while((n = recv_handshake(t, buf)) > 0) {
 		switch(t->state) {
 			case SS_1_CONNECTED:
 				am = check_auth_method(buf, n, &t->client);
@@ -342,6 +386,11 @@ static int handshake(struct thread *t) {
 				}
 				break;
 			case SS_3_AUTHED:
+				if(n >= 4 && buf[1] == 3) {
+					ret = udp_associate(&t->client, buf, n, &bind_addr, timeout);
+					if(ret) send_error(t->client.fd, ret);
+					return -1;
+				}
 				ret = connect_socks_target(buf, n, &t->client);
 				if(ret < 0) {
 					send_error(t->client.fd, ret*-1);

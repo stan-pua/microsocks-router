@@ -1,3 +1,5 @@
 *.o
 *.out
-
+/microsocks
+/build/
+__pycache__/

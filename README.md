@@ -1,5 +1,9 @@
-MicroSocks - multithreaded, small, efficient SOCKS5 server.
-===========================================================
+MicroSocks Router - lightweight TCP/UDP SOCKS5 server.
+====================================================
+
+Router-focused fork of [rofl0r/microsocks](https://github.com/rofl0r/microsocks),
+with UDP ASSOCIATE and compact static ARMv7 builds. The upstream MIT license and
+copyright notice are preserved in [COPYING](COPYING).
 
 a SOCKS5 service that you can run on your remote boxes to tunnel connections
 through them, if for some reason SSH doesn't cut it for you.
@@ -43,6 +47,13 @@ compilation/installation
 
     make && sudo make install
 
+GitHub Actions builds on every push and can also be started manually from
+**Actions → Build → Run workflow**. Successful runs publish the
+`microsocks-router-armv7-musleabi` artifact: a stripped static ARMv7 soft-float
+executable and `SHA256SUMS`. After downloading and extracting it, verify with
+`sha256sum --check SHA256SUMS`. Build tools are pinned to Zig 0.13.0; GitHub Actions
+are pinned to commit hashes.
+
 if you want to override variables used in the Makefile, such as CC, CFLAGS, LDFLAGS,
 prefix: do so in config.mak:
 
@@ -83,13 +94,76 @@ Supported SOCKS5 Features
 -------------------------
 - authentication: none, password, one-time
 - IPv4, IPv6, DNS
-- TCP (no UDP at this time)
+- TCP CONNECT and UDP ASSOCIATE
+- UDP fragmentation is not supported; packets with nonzero FRAG are dropped
+
+Router / Mihomo
+---------------
+
+Run the server on the router (TCP and UDP are enabled together):
+
+    ./microsocks -i 0.0.0.0 -p 1080 -u router -P 'change-me'
+
+Use a SOCKS5 node with `udp: true` in Mihomo; see [examples/mihomo.yaml](examples/mihomo.yaml).
+Replace the router address and credentials in the example. No extra runtime
+dependencies are required beyond libc and pthreads.
+
+Each UDP association gets an ephemeral UDP port on the same local IP as its TCP
+control connection. Allow these UDP ports from the client network if the router's
+input firewall is restrictive; opening only UDP 1080 is not sufficient. Direct
+client-to-router access is supported, not forwarding only TCP 1080 through NAT.
+
+UDP packets must come from the TCP client's IP. A nonzero source port in the
+ASSOCIATE request is enforced; otherwise the first valid forwarded datagram pins
+the source port. The relay closes when the TCP control connection closes or the
+`-t` idle timeout expires. Only replies from contacted IP:port endpoints are
+forwarded, with the 256 most recently used endpoints retained per association.
+UDP buffers are heap-allocated to preserve the small musl thread stack.
+
+For a static ARMv7 binary, use a musl cross-compiler (adjust its name to your SDK):
+
+    make clean
+    make CC=arm-linux-musleabi-gcc CFLAGS='-Os -march=armv7-a -mfloat-abi=soft -std=c99 -Wall' LDFLAGS=-static
+
+This soft-float build does not require an FPU or a particular dynamic loader.
+For a hard-float SDK, use `arm-linux-musleabihf-gcc` and its matching CPU/FPU flags.
+Alternatively, with Zig 0.13.0 installed, `make arm` creates
+`build/microsocks-armv7-musleabi`, a static ARMv7 soft-float executable.
+See [tests/router-results.md](tests/router-results.md) for real-router validation
+and benchmark commands. `make arm-probe` builds its test helper (loopback by default).
+The [CPU profiling report](tests/router-profile.md) explains the loopback
+bottleneck and provides an optional diagnostic sampler.
+See [the first UDP A/B results](tests/router-ab.md) for the earlier loopback
+and echo experiments.
+See [direct iperf3 and SOCKS TCP results](tests/router-iperf.md) for two-endpoint
+link measurements and the correction to the earlier UDP echo interpretation.
+The [UDP backpressure report](tests/router-udp-optimization.md) has the latest
+ARM artifact, actual UDP receiver measurements and reproduction commands.
+
+Tests
+-----
+
+Tests require Python 3 and use only local loopback echo servers:
+
+    make test
+    MIHOMO_BIN=mihomo make test
+    make test-backpressure
+
+The second command also tests authenticated TCP/UDP through a real Mihomo
+process using an isolated temporary config. Without `MIHOMO_BIN`, those two
+tests are skipped. To test a cross-built static binary with QEMU:
+
+    MICROSOCKS_RUNNER=qemu-arm-static python3 tests/test_socks.py build/microsocks-armv7-musleabi
+
+`make test-backpressure` runs three focused tests with forced partial sends and
+`EAGAIN`; its fault injector is never linked into the regular executable.
 
 Troubleshooting
 ---------------
 
-if you experience segfaults, try raising the `THREAD_STACK_SIZE` in sockssrv.c
-for your platform in steps of 4KB.
+The default thread stack is at least 32 KB, including on musl/ARM, to leave
+room for DNS resolution during UDP forwarding. If you experience segfaults,
+try a larger stack, for example `make clean && make CPPFLAGS=-DTHREAD_STACK_SIZE=65536`.
 
 if this fixes your issue please file a pull request.
 
