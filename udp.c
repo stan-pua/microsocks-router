@@ -123,14 +123,47 @@ static size_t pack_address(unsigned char *buf, const union sockaddr_union *addr)
 	return 19;
 }
 
-static int udp_socket(union sockaddr_union *addr) {
+static unsigned relay_min, relay_max;
+
+int udp_set_port_range(const char *range) {
+	char *end;
+	if(!*range || range[strspn(range, "0123456789-")]) return -1;
+	long first = strtol(range, &end, 10);
+	if(first < 1 || first > 65535 || *end != '-') return -1;
+	long last = strtol(end+1, &end, 10);
+	if(last < first || last > 65535 || *end) return -1;
+	relay_min = first;
+	relay_max = last;
+	return 0;
+}
+
+static int bind_relay(int fd, union sockaddr_union *addr) {
+	if(!relay_min) {
+		set_port(addr, 0);
+		return bindtoip(fd, addr);
+	}
+	unsigned count = relay_max - relay_min + 1;
+	struct timespec now = {0};
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	unsigned seed = now.tv_nsec ^ fd;
+	unsigned start = rand_r(&seed) % count;
+	for(unsigned i=0; i<count; i++) {
+		set_port(addr, htons(relay_min + (start+i) % count));
+		if(!bindtoip(fd, addr)) return 0;
+		if(errno != EADDRINUSE) break;
+	}
+	return -1;
+}
+
+static int udp_socket(union sockaddr_union *addr, int relay) {
 	int af = SOCKADDR_UNION_AF(addr);
 	int fd = socket(af, SOCK_DGRAM, 0);
 	if(fd < 0) return -1;
 	/* Separate egress sockets keep mapped addresses out of reply matching. */
 	int yes = 1;
 	if((af == AF_INET6 && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof yes)) ||
-	   bindtoip(fd, addr) || fcntl(fd, F_SETFL, O_NONBLOCK) == -1) {
+	   (relay ? bind_relay(fd, addr) : bindtoip(fd, addr)) ||
+	   fcntl(fd, F_SETFL, O_NONBLOCK) == -1) {
 		close(fd);
 		return -1;
 	}
@@ -146,7 +179,7 @@ static int egress_socket(struct udp_session *s, int af, const union sockaddr_uni
 		if(bindaf == af) addr = *bindaddr;
 		else SOCKADDR_UNION_AF(&addr) = af;
 		set_port(&addr, 0);
-		s->fds[index].fd = udp_socket(&addr);
+		s->fds[index].fd = udp_socket(&addr, 0);
 #ifdef __linux__
 		/* Replies can queue while the client-facing socket is backpressured. */
 		if(s->fds[index].fd >= 0) {
@@ -417,8 +450,7 @@ int udp_associate(struct client *client, const unsigned char *request, size_t n,
 	if(getsockname(client->fd, (struct sockaddr *)&local, &addrlen)) goto out;
 	normalize_address(&local);
 	s->relay_family = SOCKADDR_UNION_AF(&local);
-	set_port(&local, 0);
-	s->fds[1].fd = udp_socket(&local);
+	s->fds[1].fd = udp_socket(&local, 1);
 	if(s->fds[1].fd < 0) goto out;
 	addrlen = sizeof local;
 	if(getsockname(s->fds[1].fd, (struct sockaddr *)&local, &addrlen)) goto out;

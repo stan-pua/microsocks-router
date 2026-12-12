@@ -432,7 +432,8 @@ static int usage(void) {
 	dprintf(2,
 		"MicroSocks SOCKS5 Server\n"
 		"------------------------\n"
-		"usage: microsocks -1 -q -t timeout -i listenip -p port -u user -P pass -b bindaddr -w ips\n"
+		"usage: microsocks -1 -q -t timeout -i listenip -p port -U min-max -u user -P pass -b bindaddr -w ips\n"
+		"-U min-max limits client-facing UDP relay ports (default: ephemeral).\n"
 		"all arguments are optional.\n"
 		"by default listenip is 0.0.0.0 and port 1080.\n\n"
 		"-q disables logging.\n"
@@ -464,7 +465,7 @@ int main(int argc, char** argv) {
 	const char *listenip = "0.0.0.0";
 	char *p, *q;
 	unsigned port = 1080;
-	while((ch = getopt(argc, argv, ":1qb:t:i:p:u:P:w:")) != -1) {
+	while((ch = getopt(argc, argv, ":1qb:t:i:p:U:u:P:w:")) != -1) {
 		switch(ch) {
 			case 'w': /* fall-through */
 			case '1':
@@ -486,6 +487,12 @@ int main(int argc, char** argv) {
 				break;
 			case 'q':
 				quiet = 1;
+				break;
+			case 'U':
+				if(udp_set_port_range(optarg)) {
+					dprintf(2, "error: expected -U min-max with 1 <= min <= max <= 65535\n");
+					return 1;
+				}
 				break;
 			case 't':
 				timeout = atoi(optarg);

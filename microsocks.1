@@ -13,6 +13,7 @@
 .Op Fl i Ar addr
 .Op Fl P Ar pass
 .Op Fl p Ar port
+.Op Fl U Ar min-max
 .Op Fl u Ar user
 .Op Fl w Ar ips
 .Oc
@@ -37,7 +38,7 @@ Both TCP CONNECT and UDP ASSOCIATE are supported for IPv4, IPv6 and domain-name
 destinations. UDP fragmentation is not supported; fragmented SOCKS5 datagrams
 are dropped.
 .Pp
-Each UDP association listens on an ephemeral UDP port on the local address of
+Each UDP association listens on a UDP port on the local address of
 its TCP control connection. The firewall must allow these ports from clients;
 allowing only UDP port 1080 is not sufficient. UDP clients must use the same
 source IP as the TCP connection. A requested nonzero source port is enforced;
@@ -75,6 +76,10 @@ TCP port to listen to. Default to
 .Cm 1080 .
 .It Fl q
 Quiet mode: suppress logging messages.
+.It Fl U Ar min-max
+Limit client-facing UDP relay ports to an inclusive range from 1 to 65535.
+By default the OS assigns ephemeral ports. If all ports in the range are busy,
+new associations fail. Outbound UDP sockets are unaffected.
 .It Fl t Ar timeout
 Close idle connections after
 .Ar timeout

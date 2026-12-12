@@ -63,7 +63,7 @@ prefix: do so in config.mak:
 command line options
 --------------------
 
-    microsocks -1 -q -t timeout -i listenip -p port -u user -P passw -b bindaddr -w wl
+    microsocks -1 -q -t timeout -i listenip -p port -U min-max -u user -P passw -b bindaddr -w wl
 
 ```
 all arguments are optional.
@@ -108,8 +108,13 @@ Use a SOCKS5 node with `udp: true` in Mihomo; see [examples/mihomo.yaml](example
 Replace the router address and credentials in the example. No extra runtime
 dependencies are required beyond libc and pthreads.
 
-Each UDP association gets an ephemeral UDP port on the same local IP as its TCP
-control connection. Allow these UDP ports from the client network if the router's
+Each UDP association gets a UDP port on the same local IP as its TCP control
+connection. By default the OS chooses an ephemeral port. Use `-U 50181-50380`
+to restrict client-facing relay ports to that inclusive range. Busy ports are
+skipped; when all are busy, new associations fail rather than binding outside
+the range. Outbound UDP sockets are unaffected.
+
+Allow these UDP ports from the client network if the router's
 input firewall is restrictive; opening only UDP 1080 is not sufficient. Direct
 client-to-router access is supported, not forwarding only TCP 1080 through NAT.
 

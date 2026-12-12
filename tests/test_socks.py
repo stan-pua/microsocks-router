@@ -262,6 +262,38 @@ class SocksTests(unittest.TestCase):
         self.assertEqual(len(data) - 3 - size, len(payload))
         self.assertEqual(data[3 + size:], payload)
 
+    def test_udp_relay_range(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            for _ in range(50):
+                busy = self.resource(udp_client())
+                port = busy.getsockname()[1]
+                other = port + 1 if port < 65535 else port - 1
+                try:
+                    probe.bind(("127.0.0.1", other))
+                    break
+                except OSError:
+                    busy.close()
+            else:
+                self.skipTest("no consecutive UDP ports available")
+            low, high = sorted((port, other))
+            proxy = self.resource(Proxy("-U", f"{low}-{high}"))
+        _, relay = self.association(proxy)
+        self.assertEqual(relay[1], other)
+        self.roundtrip(self.resource(udp_client()), relay)
+        with proxy.connect() as control:
+            control.sendall(b"\x05\x03\x00" + address("0.0.0.0", 0))
+            self.assertEqual(reply(control)[0], 1)
+        busy.close()
+        _, second = self.association(proxy)
+        self.assertEqual(second[1], port)
+
+    def test_invalid_udp_relay_range(self):
+        for value in ("", "0-1", "2-1", "1-65536", "1", "1-", "1-2x", "-1-2"):
+            with self.subTest(value=value):
+                result = subprocess.run(RUNNER + [PROGRAM, "-U", value], capture_output=True, timeout=3)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"-U min-max", result.stderr)
+
     def test_ipv4_and_binary_payloads(self):
         _, relay = self.association()
         self.assertEqual(relay[0], "127.0.0.1")
