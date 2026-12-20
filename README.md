@@ -125,6 +125,18 @@ the source port. The relay closes when the TCP control connection closes or the
 forwarded, with the 256 most recently used endpoints retained per association.
 UDP buffers are heap-allocated to preserve the small musl thread stack.
 
+Unless `-q` is given, each association is logged when it starts (client and
+relay port), for each new destination (the first 16 per association), when it
+fails to start, and when it ends, with the reason and the packet and byte counts
+in each direction:
+
+    client[5] 192.168.1.20: udp associate, relay 192.168.1.1:40007
+    client[5] 192.168.1.20: udp to 142.250.82.127:19302
+    client[5] 192.168.1.20: udp closed after 120s (client closed the control connection), sent 2 packets/40 bytes, received 2 packets/64 bytes
+
+Without `-t`, an association whose client disappears without closing the TCP
+control connection (sleep, network change) stays open until microsocks restarts.
+
 For a static ARMv7 binary, use a musl cross-compiler (adjust its name to your SDK):
 
     make clean

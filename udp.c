@@ -24,6 +24,19 @@
 #define UDP_REPLY_BATCH 4
 #define UDP_REPLY_SLOT 1536
 #endif
+/* Log at most this many destinations per association, so a chatty client can't flood the log. */
+#define UDP_LOGGED_TARGETS 16
+
+#ifndef CONFIG_LOG
+#define CONFIG_LOG 1
+#endif
+/* Same as the TCP log in sockssrv.c: stderr through dprintf, which needs no locking. */
+static int udp_quiet;
+#define udplog(...) do { if(CONFIG_LOG && !udp_quiet) dprintf(2, __VA_ARGS__); } while(0)
+
+void udp_set_quiet(int quiet) {
+	udp_quiet = quiet;
+}
 
 struct udp_target {
 	union sockaddr_union addr;
@@ -38,6 +51,10 @@ struct udp_session {
 	unsigned char buffer[UDP_BUFFER_SIZE];
 	int relay_family;
 	int client_connected;
+	int client_fd;
+	char client_name[INET6_ADDRSTRLEN];
+	unsigned logged_targets;
+	uint64_t packets_out, bytes_out, packets_back, bytes_back;
 #ifdef __linux__
 	struct mmsghdr replies[UDP_REPLY_BATCH];
 	struct iovec reply_iov[UDP_REPLY_BATCH][2];
@@ -66,6 +83,19 @@ static int same_ip(const union sockaddr_union *a, const union sockaddr_union *b)
 
 static int same_endpoint(const union sockaddr_union *a, const union sockaddr_union *b) {
 	return same_ip(a, b) && SOCKADDR_UNION_PORT(a) == SOCKADDR_UNION_PORT(b);
+}
+
+static void format_ip(const union sockaddr_union *addr, char *buf, size_t size) {
+	if(!inet_ntop(SOCKADDR_UNION_AF(addr), SOCKADDR_UNION_ADDRESS(addr), buf, size))
+		snprintf(buf, size, "?");
+}
+
+static void format_endpoint(const union sockaddr_union *addr, char *buf, size_t size) {
+	char ip[INET6_ADDRSTRLEN];
+	format_ip(addr, ip, sizeof ip);
+	unsigned port = ntohs(SOCKADDR_UNION_PORT(addr));
+	if(SOCKADDR_UNION_AF(addr) == AF_INET6) snprintf(buf, size, "[%s]:%u", ip, port);
+	else snprintf(buf, size, "%s:%u", ip, port);
 }
 
 static void set_port(union sockaddr_union *addr, unsigned short port) {
@@ -164,7 +194,9 @@ static int udp_socket(union sockaddr_union *addr, int relay) {
 	if((af == AF_INET6 && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof yes)) ||
 	   (relay ? bind_relay(fd, addr) : bindtoip(fd, addr)) ||
 	   fcntl(fd, F_SETFL, O_NONBLOCK) == -1) {
+		int saved = errno; /* the caller reports why */
 		close(fd);
+		errno = saved;
 		return -1;
 	}
 	return fd;
@@ -196,17 +228,38 @@ static int egress_socket(struct udp_session *s, int af, const union sockaddr_uni
 	return s->fds[index].fd;
 }
 
-static void remember_target(struct udp_session *s, const union sockaddr_union *addr) {
+/* Returns 1 when the destination was not in the table yet. */
+static int remember_target(struct udp_session *s, const union sockaddr_union *addr) {
 	size_t i, oldest = 0;
+	int fresh = 1;
 	for(i=0; i<UDP_TARGETS; i++) {
-		if(!s->targets[i].used || same_endpoint(addr, &s->targets[i].addr)) {
+		if(!s->targets[i].used) {
 			oldest = i;
+			break;
+		}
+		if(same_endpoint(addr, &s->targets[i].addr)) {
+			oldest = i;
+			fresh = 0;
 			break;
 		}
 		if(s->targets[i].used < s->targets[oldest].used) oldest = i;
 	}
 	s->targets[oldest].addr = *addr;
 	s->targets[oldest].used = ++s->sequence;
+	return fresh;
+}
+
+static void log_target(struct udp_session *s, const union sockaddr_union *target, const char *name) {
+	if(s->logged_targets > UDP_LOGGED_TARGETS) return;
+	if(s->logged_targets++ == UDP_LOGGED_TARGETS) {
+		udplog("client[%d] %s: udp to more than %d destinations, not logging the rest\n",
+		       s->client_fd, s->client_name, UDP_LOGGED_TARGETS);
+		return;
+	}
+	char dest[INET6_ADDRSTRLEN + 8];
+	format_endpoint(target, dest, sizeof dest);
+	if(name) udplog("client[%d] %s: udp to %s (%s)\n", s->client_fd, s->client_name, name, dest);
+	else udplog("client[%d] %s: udp to %s\n", s->client_fd, s->client_name, dest);
 }
 
 static int known_target(struct udp_session *s, const union sockaddr_union *addr) {
@@ -233,13 +286,15 @@ static ssize_t receive_packet(int fd, unsigned char *buf, size_t size, union soc
 	return n;
 }
 
-static int send_target(struct udp_session *s, union sockaddr_union *target,
+static int send_target(struct udp_session *s, union sockaddr_union *target, const char *name,
                        const unsigned char *buf, size_t n, const union sockaddr_union *bindaddr) {
 	int fd = egress_socket(s, SOCKADDR_UNION_AF(target), bindaddr);
 	if(fd < 0 || !SOCKADDR_UNION_PORT(target)) return 0;
 	if(sendto(fd, buf, n, 0, (struct sockaddr *)target, SOCKADDR_UNION_LENGTH(target)) != (ssize_t)n)
 		return 0;
-	remember_target(s, target);
+	if(remember_target(s, target)) log_target(s, target, name);
+	s->packets_out++;
+	s->bytes_out += n;
 	return 1;
 }
 
@@ -269,11 +324,11 @@ static int relay_request(struct udp_session *s, const union sockaddr_union *bind
 			memset(&target, 0, sizeof target);
 			memcpy(&target, p->ai_addr, p->ai_addrlen);
 			normalize_address(&target);
-			sent = send_target(s, &target, s->buffer+header, n-header, bindaddr);
+			sent = send_target(s, &target, name, s->buffer+header, n-header, bindaddr);
 		}
 		freeaddrinfo(list);
 	} else {
-		sent = send_target(s, &target, s->buffer+header, n-header, bindaddr);
+		sent = send_target(s, &target, NULL, s->buffer+header, n-header, bindaddr);
 	}
 	/* Learn the NAT-translated source port only from a valid, forwarded packet. */
 	if(sent && !SOCKADDR_UNION_PORT(&s->client)) set_port(&s->client, SOCKADDR_UNION_PORT(&source));
@@ -329,6 +384,8 @@ static int relay_response(struct udp_session *s, int fd) {
 	size_t header = 3 + pack_address(reply+3, &source);
 	/* SOCKS encapsulation must fit inside a single datagram on the client leg. */
 	if((size_t)n + header > (s->relay_family == AF_INET ? 65507U : 65527U)) return 0;
+	s->packets_back++;
+	s->bytes_back += n;
 #ifdef __linux__
 	unsigned i = s->reply_count++;
 	memcpy(s->reply_data[i], reply, header);
@@ -370,13 +427,26 @@ static int64_t monotonic_ms(void) {
 	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static void relay_loop(struct udp_session *s, const union sockaddr_union *bindaddr, int timeout) {
+/* Why the TCP control connection woke poll; any event there ends the association. */
+static const char *control_end_reason(int fd, short revents) {
+	if(revents & POLLNVAL) return "control connection invalid";
+	if(revents & POLLERR) return "control connection error";
+	char c;
+	ssize_t n = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+	if(n == 0) return "client closed the control connection";
+	if(n > 0) return "client sent data on the control connection";
+	if(errno == EAGAIN || errno == EWOULDBLOCK) return "control connection hung up";
+	return "control connection reset";
+}
+
+/* Returns why the association ended. */
+static const char *relay_loop(struct udp_session *s, const union sockaddr_union *bindaddr, int timeout) {
 	int64_t last_activity = timeout > 0 ? monotonic_ms() : 0;
 	for(;;) {
 		int wait = -1;
 		if(timeout > 0) {
 			int64_t remaining = (int64_t)timeout * 1000 - (monotonic_ms() - last_activity);
-			if(remaining <= 0) return;
+			if(remaining <= 0) return "idle timeout";
 			wait = remaining > INT_MAX ? INT_MAX : remaining;
 		}
 #ifdef __linux__
@@ -386,10 +456,11 @@ static void relay_loop(struct udp_session *s, const union sockaddr_union *bindad
 #endif
 		int ready = poll(s->fds, 4, wait);
 		if(ready < 0 && errno == EINTR) continue;
-		if(ready < 0) return;
+		if(ready < 0) return "poll error";
 		if(!ready) continue;
 		/* The association ends with the control connection, even under UDP load. */
-		if(s->fds[0].revents || (s->fds[1].revents & (POLLERR | POLLHUP | POLLNVAL))) return;
+		if(s->fds[0].revents) return control_end_reason(s->fds[0].fd, s->fds[0].revents);
+		if(s->fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) return "relay socket error";
 		int active = 0;
 #ifdef __linux__
 		if(s->fds[1].revents & POLLOUT) active |= flush_replies(s);
@@ -428,43 +499,76 @@ static void relay_loop(struct udp_session *s, const union sockaddr_union *bindad
 	}
 }
 
+static int associate_failed(int fd, const char *peer, const char *why, int code) {
+	udplog("client[%d] %s: udp associate failed: %s\n", fd, peer, why);
+	return code;
+}
+
 int udp_associate(struct client *client, const unsigned char *request, size_t n,
                   const union sockaddr_union *bindaddr, int timeout) {
-	union sockaddr_union requested, local;
-	char name[256];
-	if(n < 4 || request[0] != 5 || request[1] != 3 || request[2]) return 1;
-	if(request[3] != 1 && request[3] != 3 && request[3] != 4) return 8;
+	union sockaddr_union requested, local, peer = client->addr;
+	char name[256], peer_name[INET6_ADDRSTRLEN];
+	normalize_address(&peer);
+	format_ip(&peer, peer_name, sizeof peer_name);
+	if(n < 4 || request[0] != 5 || request[1] != 3 || request[2])
+		return associate_failed(client->fd, peer_name, "malformed request", 1);
+	if(request[3] != 1 && request[3] != 3 && request[3] != 4)
+		return associate_failed(client->fd, peer_name, "unsupported address type", 8);
 	size_t len = parse_address(request+3, n-3, &requested, name);
-	if(!len || len != n-3) return 1;
+	if(!len || len != n-3) return associate_failed(client->fd, peer_name, "malformed request", 1);
 	struct udp_session *s = calloc(1, sizeof *s);
-	if(!s) return 1;
+	if(!s) return associate_failed(client->fd, peer_name, "out of memory", 1);
 	int i, result = 1;
+	const char *failure = NULL;
 	for(i=0; i<4; i++) s->fds[i] = (struct pollfd){.fd = -1, .events = POLLIN};
 	s->fds[0].fd = client->fd;
-	s->client = client->addr;
-	normalize_address(&s->client);
+	s->client_fd = client->fd;
+	memcpy(s->client_name, peer_name, sizeof s->client_name);
+	s->client = peer;
 	/* The authenticated TCP peer, not a client-supplied address, owns the relay. */
 	unsigned short port = request[3] == 3 ? requested.v4.sin_port : SOCKADDR_UNION_PORT(&requested);
 	set_port(&s->client, port);
 	socklen_t addrlen = sizeof local;
-	if(getsockname(client->fd, (struct sockaddr *)&local, &addrlen)) goto out;
+	if(getsockname(client->fd, (struct sockaddr *)&local, &addrlen)) {
+		failure = "cannot read the listening address";
+		goto out;
+	}
 	normalize_address(&local);
 	s->relay_family = SOCKADDR_UNION_AF(&local);
 	s->fds[1].fd = udp_socket(&local, 1);
-	if(s->fds[1].fd < 0) goto out;
+	if(s->fds[1].fd < 0) {
+		failure = errno == EADDRINUSE && relay_min ? "no free port in the -U relay range"
+		                                           : "cannot open the relay socket";
+		goto out;
+	}
 	addrlen = sizeof local;
-	if(getsockname(s->fds[1].fd, (struct sockaddr *)&local, &addrlen)) goto out;
+	if(getsockname(s->fds[1].fd, (struct sockaddr *)&local, &addrlen)) {
+		failure = "cannot read the relay address";
+		goto out;
+	}
 	unsigned char reply[22] = {5, 0, 0};
 	size_t replylen = 3 + pack_address(reply+3, &local), sent = 0;
 	while(sent < replylen) {
 		ssize_t written = send(client->fd, reply+sent, replylen-sent, 0);
 		if(written < 0 && errno == EINTR) continue;
-		if(written <= 0) goto out;
+		if(written <= 0) {
+			failure = "cannot send the reply to the client";
+			goto out;
+		}
 		sent += written;
 	}
 	result = 0;
-	relay_loop(s, bindaddr, timeout);
+	char relay[INET6_ADDRSTRLEN + 8];
+	format_endpoint(&local, relay, sizeof relay);
+	udplog("client[%d] %s: udp associate, relay %s\n", client->fd, peer_name, relay);
+	int64_t started = monotonic_ms();
+	const char *reason = relay_loop(s, bindaddr, timeout);
+	udplog("client[%d] %s: udp closed after %llds (%s), sent %llu packets/%llu bytes, received %llu packets/%llu bytes\n",
+	       client->fd, peer_name, (long long)((monotonic_ms() - started) / 1000), reason,
+	       (unsigned long long)s->packets_out, (unsigned long long)s->bytes_out,
+	       (unsigned long long)s->packets_back, (unsigned long long)s->bytes_back);
 	out:
+	if(failure) associate_failed(client->fd, peer_name, failure, result);
 	for(i=1; i<4; i++) if(s->fds[i].fd != -1) close(s->fds[i].fd);
 	free(s);
 	return result;

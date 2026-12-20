@@ -496,6 +496,7 @@ int main(int argc, char** argv) {
 				break;
 			case 'q':
 				quiet = 1;
+				udp_set_quiet(1);
 				break;
 			case 'U':
 				if(udp_set_port_range(optarg)) {
