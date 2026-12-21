@@ -162,14 +162,28 @@ static int connect_socks_target(unsigned char *buf, size_t n, struct client *cli
 	}
 	unsigned short port;
 	port = (buf[minlen-2] << 8) | buf[minlen-1];
-	/* there's no suitable errorcode in rfc1928 for dns lookup failure */
-	if(resolve(namebuf, port, &remote)) return -EC_GENERAL_FAILURE;
-	struct addrinfo* raddr = addr_choose(remote, &bind_addr);
+	/* With -D, DNS over TCP goes to the redirect resolver instead of the requested server. */
+	union sockaddr_union dns_addr;
+	const char *dns_via = port == 53 ? udp_dns_redirect(&dns_addr) : NULL;
+	struct addrinfo dns_ai, *raddr;
+	remote = NULL;
+	if(dns_via) {
+		memset(&dns_ai, 0, sizeof dns_ai);
+		dns_ai.ai_family = SOCKADDR_UNION_AF(&dns_addr);
+		dns_ai.ai_socktype = SOCK_STREAM;
+		dns_ai.ai_addr = (struct sockaddr *)&dns_addr;
+		dns_ai.ai_addrlen = SOCKADDR_UNION_LENGTH(&dns_addr);
+		raddr = &dns_ai;
+	} else {
+		/* there's no suitable errorcode in rfc1928 for dns lookup failure */
+		if(resolve(namebuf, port, &remote)) return -EC_GENERAL_FAILURE;
+		raddr = addr_choose(remote, &bind_addr);
+	}
 	int fd = socket(raddr->ai_family, SOCK_STREAM, 0);
 	if(fd == -1) {
 		eval_errno:
 		if(fd != -1) close(fd);
-		freeaddrinfo(remote);
+		if(remote) freeaddrinfo(remote);
 		switch(errno) {
 			case ETIMEDOUT:
 				return -EC_TTL_EXPIRED;
@@ -196,13 +210,17 @@ static int connect_socks_target(unsigned char *buf, size_t n, struct client *cli
 	if(connect(fd, raddr->ai_addr, raddr->ai_addrlen) == -1)
 		goto eval_errno;
 
-	freeaddrinfo(remote);
+	if(remote) freeaddrinfo(remote);
 	if(CONFIG_LOG) {
 		char clientname[256];
 		af = SOCKADDR_UNION_AF(&client->addr);
 		void *ipdata = SOCKADDR_UNION_ADDRESS(&client->addr);
 		inet_ntop(af, ipdata, clientname, sizeof clientname);
-		dolog("client[%d] %s: connected to %s:%d\n", client->fd, clientname, namebuf, port);
+		if(dns_via)
+			dolog("client[%d] %s: connected to %s:%d, dns redirected to %s\n",
+			      client->fd, clientname, namebuf, port, dns_via);
+		else
+			dolog("client[%d] %s: connected to %s:%d\n", client->fd, clientname, namebuf, port);
 	}
 	return fd;
 }
@@ -441,8 +459,11 @@ static int usage(void) {
 	dprintf(2,
 		"MicroSocks SOCKS5 Server\n"
 		"------------------------\n"
-		"usage: microsocks -1 -q -t timeout -i listenip -p port -U min-max -u user -P pass -b bindaddr -w ips\n"
+		"usage: microsocks -1 -q -t timeout -i listenip -p port -U min-max -D resolver -u user -P pass -b bindaddr -w ips\n"
 		"-U min-max limits client-facing UDP relay ports (default: ephemeral).\n"
+		"-D resolver sends DNS that goes through the proxy (UDP and TCP to port 53) to this\n"
+		"   resolver instead of the server the client asked, e.g. -D 192.168.1.1 or -D [::1]:53.\n"
+		"   UDP answers are labeled with the server the client asked, so clients accept them.\n"
 		"all arguments are optional.\n"
 		"by default listenip is 0.0.0.0 and port 1080.\n\n"
 		"-q disables logging.\n"
@@ -474,7 +495,7 @@ int main(int argc, char** argv) {
 	const char *listenip = "0.0.0.0";
 	char *p, *q;
 	unsigned port = 1080;
-	while((ch = getopt(argc, argv, ":1qb:t:i:p:U:u:P:w:")) != -1) {
+	while((ch = getopt(argc, argv, ":1qb:t:i:p:U:D:u:P:w:")) != -1) {
 		switch(ch) {
 			case 'w': /* fall-through */
 			case '1':
@@ -501,6 +522,13 @@ int main(int argc, char** argv) {
 			case 'U':
 				if(udp_set_port_range(optarg)) {
 					dprintf(2, "error: expected -U min-max with 1 <= min <= max <= 65535\n");
+					return 1;
+				}
+				break;
+			case 'D':
+				if(udp_set_dns_redirect(optarg)) {
+					dprintf(2, "error: expected -D with an IP address and optional port, "
+					           "e.g. 192.168.1.1, 192.168.1.1:53 or [::1]:53\n");
 					return 1;
 				}
 				break;

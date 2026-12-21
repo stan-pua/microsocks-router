@@ -137,6 +137,27 @@ in each direction:
 Without `-t`, an association whose client disappears without closing the TCP
 control connection (sleep, network change) stays open until microsocks restarts.
 
+### DNS redirect (`-D`)
+
+`-D resolver` sends DNS that goes through the proxy, UDP and TCP to port 53, to
+`resolver` (for example the router's own DNS) instead of the server the client
+asked. This helps when clients use a DNS server the proxy can't reach, such as
+one that only exists inside a VPN tunnel on the client:
+
+    microsocks -i 192.168.1.1 -p 1081 -U 40000-40999 -D 192.168.1.1
+
+UDP answers are labeled with the server the client asked, so the client's
+resolver accepts them. Answers are matched to queries by DNS transaction id;
+the last 64 queries of each association are tracked, and an answer with an
+unknown id is labeled with the most recent server. TCP to port 53 is connected
+to the resolver directly. Log lines show the redirect:
+
+    client[5] 192.168.1.20: udp to 10.64.0.1:53, dns redirected to 192.168.1.1:53
+    client[7] 192.168.1.20: connected to 10.64.0.1:53, dns redirected to 192.168.1.1:53
+
+All traffic to port 53 is treated as DNS, including DNS over TCP. DNS over TLS
+(853) and DNS over HTTPS (443) are not affected.
+
 For a static ARMv7 binary, use a musl cross-compiler (adjust its name to your SDK):
 
     make clean

@@ -43,11 +43,23 @@ struct udp_target {
 	uint64_t used;
 };
 
+/* With -D, a DNS query sent to the redirect resolver, so its answer can be labeled with the
+   server the client asked. Keyed by the DNS transaction id. */
+#define DNS_PENDING 64
+struct dns_query {
+	union sockaddr_union original;
+	uint64_t used; /* 0 = free slot */
+	unsigned short id;
+};
+
 struct udp_session {
 	struct pollfd fds[4]; /* TCP control, client relay, IPv4 and IPv6 egress. */
 	union sockaddr_union client;
 	struct udp_target targets[UDP_TARGETS];
 	uint64_t sequence;
+	struct dns_query dns[DNS_PENDING];
+	union sockaddr_union dns_last; /* fallback label for an answer whose id is unknown */
+	int dns_have_last;
 	unsigned char buffer[UDP_BUFFER_SIZE];
 	int relay_family;
 	int client_connected;
@@ -167,6 +179,103 @@ int udp_set_port_range(const char *range) {
 	return 0;
 }
 
+/* -D: DNS sent through the proxy (destination port 53) goes to this resolver instead. */
+static union sockaddr_union dns_redirect;
+static int dns_redirect_set;
+static char dns_redirect_name[INET6_ADDRSTRLEN + 8];
+
+/* Accepts 192.168.1.1, 192.168.1.1:53, ::1, [::1] and [::1]:53. The port defaults to 53. */
+int udp_set_dns_redirect(const char *spec) {
+	char host[INET6_ADDRSTRLEN];
+	const char *port_text = NULL;
+	size_t len;
+	if(spec[0] == '[') {
+		const char *close = strchr(spec, ']');
+		if(!close || close == spec+1) return -1;
+		len = close - spec - 1;
+		if(close[1] == ':') port_text = close + 2;
+		else if(close[1]) return -1;
+		spec++;
+	} else {
+		const char *colon = strchr(spec, ':');
+		if(colon && !strchr(colon+1, ':')) { /* one colon: IPv4 with a port */
+			len = colon - spec;
+			port_text = colon + 1;
+		} else {
+			len = strlen(spec); /* no colon, or a bare IPv6 address */
+		}
+	}
+	if(!len || len >= sizeof host) return -1;
+	memcpy(host, spec, len);
+	host[len] = 0;
+	long port = 53;
+	if(port_text) {
+		char *end;
+		if(!*port_text || port_text[strspn(port_text, "0123456789")]) return -1;
+		port = strtol(port_text, &end, 10);
+		if(port < 1 || port > 65535) return -1;
+	}
+	union sockaddr_union addr;
+	memset(&addr, 0, sizeof addr);
+	if(inet_pton(AF_INET, host, &addr.v4.sin_addr) == 1) {
+		addr.v4.sin_family = AF_INET;
+		addr.v4.sin_port = htons(port);
+	} else if(inet_pton(AF_INET6, host, &addr.v6.sin6_addr) == 1) {
+		addr.v6.sin6_family = AF_INET6;
+		addr.v6.sin6_port = htons(port);
+	} else {
+		return -1;
+	}
+	normalize_address(&addr);
+	dns_redirect = addr;
+	dns_redirect_set = 1;
+	format_endpoint(&dns_redirect, dns_redirect_name, sizeof dns_redirect_name);
+	return 0;
+}
+
+const char *udp_dns_redirect(union sockaddr_union *addr) {
+	if(!dns_redirect_set) return NULL;
+	if(addr) *addr = dns_redirect;
+	return dns_redirect_name;
+}
+
+static void dns_remember(struct udp_session *s, const unsigned char *msg, size_t n,
+                         const union sockaddr_union *original) {
+	s->dns_last = *original;
+	s->dns_have_last = 1;
+	if(n < 2) return;
+	unsigned short id = msg[0] << 8 | msg[1];
+	size_t i, slot = DNS_PENDING;
+	for(i=0; i<DNS_PENDING; i++)  /* a retry reuses its id: update that entry */
+		if(s->dns[i].used && s->dns[i].id == id) { slot = i; break; }
+	if(slot == DNS_PENDING) {
+		slot = 0;
+		for(i=0; i<DNS_PENDING; i++) {
+			if(!s->dns[i].used) { slot = i; break; }
+			if(s->dns[i].used < s->dns[slot].used) slot = i;
+		}
+	}
+	s->dns[slot] = (struct dns_query){.original = *original, .used = ++s->sequence, .id = id};
+}
+
+/* Which server the client sent this answer's query to. */
+static int dns_original(struct udp_session *s, const unsigned char *msg, size_t n,
+                        union sockaddr_union *original) {
+	if(n >= 2) {
+		unsigned short id = msg[0] << 8 | msg[1];
+		for(size_t i=0; i<DNS_PENDING; i++) {
+			if(s->dns[i].used && s->dns[i].id == id) {
+				*original = s->dns[i].original;
+				s->dns[i].used = 0;
+				return 1;
+			}
+		}
+	}
+	if(!s->dns_have_last) return 0;
+	*original = s->dns_last;
+	return 1;
+}
+
 static int bind_relay(int fd, union sockaddr_union *addr) {
 	if(!relay_min) {
 		set_port(addr, 0);
@@ -249,7 +358,8 @@ static int remember_target(struct udp_session *s, const union sockaddr_union *ad
 	return fresh;
 }
 
-static void log_target(struct udp_session *s, const union sockaddr_union *target, const char *name) {
+static void log_target(struct udp_session *s, const union sockaddr_union *target, const char *name,
+                       int redirected) {
 	if(s->logged_targets > UDP_LOGGED_TARGETS) return;
 	if(s->logged_targets++ == UDP_LOGGED_TARGETS) {
 		udplog("client[%d] %s: udp to more than %d destinations, not logging the rest\n",
@@ -258,8 +368,10 @@ static void log_target(struct udp_session *s, const union sockaddr_union *target
 	}
 	char dest[INET6_ADDRSTRLEN + 8];
 	format_endpoint(target, dest, sizeof dest);
-	if(name) udplog("client[%d] %s: udp to %s (%s)\n", s->client_fd, s->client_name, name, dest);
-	else udplog("client[%d] %s: udp to %s\n", s->client_fd, s->client_name, dest);
+	const char *via = redirected ? ", dns redirected to " : "";
+	const char *to = redirected ? dns_redirect_name : "";
+	if(name) udplog("client[%d] %s: udp to %s (%s)%s%s\n", s->client_fd, s->client_name, name, dest, via, to);
+	else udplog("client[%d] %s: udp to %s%s%s\n", s->client_fd, s->client_name, dest, via, to);
 }
 
 static int known_target(struct udp_session *s, const union sockaddr_union *addr) {
@@ -288,11 +400,16 @@ static ssize_t receive_packet(int fd, unsigned char *buf, size_t size, union soc
 
 static int send_target(struct udp_session *s, union sockaddr_union *target, const char *name,
                        const unsigned char *buf, size_t n, const union sockaddr_union *bindaddr) {
-	int fd = egress_socket(s, SOCKADDR_UNION_AF(target), bindaddr);
-	if(fd < 0 || !SOCKADDR_UNION_PORT(target)) return 0;
-	if(sendto(fd, buf, n, 0, (struct sockaddr *)target, SOCKADDR_UNION_LENGTH(target)) != (ssize_t)n)
+	if(!SOCKADDR_UNION_PORT(target)) return 0;
+	/* With -D, DNS goes to the redirect resolver; the answer is labeled with the original server. */
+	int redirected = dns_redirect_set && ntohs(SOCKADDR_UNION_PORT(target)) == 53;
+	union sockaddr_union *dest = redirected ? &dns_redirect : target;
+	int fd = egress_socket(s, SOCKADDR_UNION_AF(dest), bindaddr);
+	if(fd < 0) return 0;
+	if(sendto(fd, buf, n, 0, (struct sockaddr *)dest, SOCKADDR_UNION_LENGTH(dest)) != (ssize_t)n)
 		return 0;
-	if(remember_target(s, target)) log_target(s, target, name);
+	if(redirected) dns_remember(s, buf, n, target);
+	if(remember_target(s, dest)) log_target(s, target, name, redirected);
 	s->packets_out++;
 	s->bytes_out += n;
 	return 1;
@@ -380,8 +497,13 @@ static int relay_response(struct udp_session *s, int fd) {
 	ssize_t n = receive_packet(fd, s->buffer, sizeof s->buffer, &source);
 	if(n < 0) return -1;
 	if(!SOCKADDR_UNION_PORT(&s->client) || !known_target(s, &source)) return 0;
+	/* An answer from the -D resolver is labeled with the server the client asked. */
+	union sockaddr_union original;
+	const union sockaddr_union *label = &source;
+	if(dns_redirect_set && same_endpoint(&source, &dns_redirect) && dns_original(s, s->buffer, n, &original))
+		label = &original;
 	unsigned char reply[UDP_HEADER_SIZE] = {0};
-	size_t header = 3 + pack_address(reply+3, &source);
+	size_t header = 3 + pack_address(reply+3, label);
 	/* SOCKS encapsulation must fit inside a single datagram on the client leg. */
 	if((size_t)n + header > (s->relay_family == AF_INET ? 65507U : 65527U)) return 0;
 	s->packets_back++;

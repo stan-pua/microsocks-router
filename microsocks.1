@@ -10,6 +10,7 @@
 .It Nm
 .Op Fl 1q
 .Op Fl b Ar ip
+.Op Fl D Ar resolver
 .Op Fl i Ar addr
 .Op Fl P Ar pass
 .Op Fl p Ar port
@@ -74,6 +75,17 @@ also to be specified.
 .It Fl p
 TCP port to listen to. Default to
 .Cm 1080 .
+.It Fl D Ar resolver
+Send DNS that goes through the proxy (UDP and TCP to port 53) to
+.Ar resolver
+instead of the server the client asked, for example
+.Ql 192.168.1.1 ,
+.Ql 192.168.1.1:53
+or
+.Ql [::1]:53 .
+The port defaults to 53.
+UDP answers are labeled with the server the client asked, matched by DNS
+transaction id, so clients accept them.
 .It Fl q
 Quiet mode: suppress logging messages.
 .It Fl U Ar min-max
