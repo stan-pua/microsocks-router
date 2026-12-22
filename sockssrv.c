@@ -35,6 +35,7 @@
 #include <limits.h>
 #include <stdint.h>
 #include <time.h>
+#include <sys/resource.h>
 #include "server.h"
 #include "sblist.h"
 #include "udp.h"
@@ -79,12 +80,14 @@
 #ifndef HANDSHAKE_TIMEOUT
 #define HANDSHAKE_TIMEOUT 15
 #endif
-/* Connections from one address that have not logged in yet. */
-#ifndef MAX_PENDING_PER_IP
-#define MAX_PENDING_PER_IP 256
+/* Default for -c: open connections from one address. */
+#ifndef MAX_CONNECTIONS_PER_IP
+#define MAX_CONNECTIONS_PER_IP 512
 #endif
+/* A TCP connection uses 2 descriptors, a UDP association up to 4. */
+#define WANTED_FD_LIMIT 4096
 
-static int quiet, timeout, public_only;
+static int quiet, timeout, public_only, max_per_ip = MAX_CONNECTIONS_PER_IP;
 static const char* auth_user;
 static const char* auth_pass;
 static sblist* auth_ips;
@@ -511,25 +514,28 @@ static void collect(sblist *threads) {
 	}
 }
 
-static int too_many_pending(sblist *threads, union sockaddr_union *addr) {
-	size_t i, pending = 0;
+/* Counts every open connection, logged in or not, so it also protects a proxy without a password. */
+static int too_many_connections(sblist *threads, union sockaddr_union *addr) {
+	size_t i, open = 0;
+	if(!max_per_ip) return 0;
 	for(i=0;i<sblist_getsize(threads);i++) {
 		struct thread* thread = *((struct thread**)sblist_get(threads, i));
-		if(!thread->done && thread->state != SS_3_AUTHED && is_authed(addr, &thread->client.addr))
-			pending++;
+		if(!thread->done && is_authed(addr, &thread->client.addr) && ++open >= max_per_ip)
+			return 1;
 	}
-	return pending >= MAX_PENDING_PER_IP;
+	return 0;
 }
 
 static int usage(void) {
 	dprintf(2,
 		"MicroSocks SOCKS5 Server\n"
 		"------------------------\n"
-		"usage: microsocks -1 -N -q -t timeout -i listenip -p port -U min-max -D resolver -u user -P pass -b bindaddr -w ips\n"
+		"usage: microsocks -1 -N -q -c max -t timeout -i listenip -p port -U min-max -D resolver -u user -P pass -b bindaddr -w ips\n"
 		"-U min-max limits client-facing UDP relay ports (default: ephemeral).\n"
 		"-D resolver sends DNS that goes through the proxy (UDP and TCP to port 53) to this\n"
 		"   resolver instead of the server the client asked, e.g. -D 192.168.1.1 or -D [::1]:53.\n"
 		"   UDP answers are labeled with the server the client asked, so clients accept them.\n"
+		"-c max limits open connections per client ip (default: 512, 0: no limit).\n"
 		"-N only connects to public internet addresses. refuses this machine, private and\n"
 		"   directly attached networks, also when a hostname resolves to one.\n"
 		"   the -D resolver stays reachable.\n"
@@ -564,7 +570,7 @@ int main(int argc, char** argv) {
 	const char *listenip = "0.0.0.0";
 	char *p, *q;
 	unsigned port = 1080;
-	while((ch = getopt(argc, argv, ":1Nqb:t:i:p:U:D:u:P:w:")) != -1) {
+	while((ch = getopt(argc, argv, ":1Nqb:c:t:i:p:U:D:u:P:w:")) != -1) {
 		switch(ch) {
 			case 'w': /* fall-through */
 			case '1':
@@ -605,6 +611,16 @@ int main(int argc, char** argv) {
 					return 1;
 				}
 				break;
+			case 'c': {
+				char *end;
+				long max = strtol(optarg, &end, 10);
+				if(end == optarg || *end || max < 0 || max > 1000000) {
+					dprintf(2, "error: expected -c with a number of connections, 0 for no limit\n");
+					return 1;
+				}
+				max_per_ip = max;
+				break;
+			}
 			case 't':
 				timeout = atoi(optarg);
 				break;
@@ -641,6 +657,13 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	signal(SIGPIPE, SIG_IGN);
+	/* The usual limit of 1024 descriptors would let one address use them all up. */
+	struct rlimit nofile;
+	if(!getrlimit(RLIMIT_NOFILE, &nofile) && nofile.rlim_cur != RLIM_INFINITY && nofile.rlim_cur < WANTED_FD_LIMIT) {
+		nofile.rlim_cur = nofile.rlim_max == RLIM_INFINITY || nofile.rlim_max > WANTED_FD_LIMIT
+		                  ? WANTED_FD_LIMIT : nofile.rlim_max;
+		setrlimit(RLIMIT_NOFILE, &nofile);
+	}
 	struct server s;
 	sblist *threads = sblist_new(sizeof (struct thread*), 8);
 	if(server_setup(&s, listenip, port)) {
@@ -664,11 +687,11 @@ int main(int argc, char** argv) {
 			continue;
 		}
 		curr->client = c;
-		if(too_many_pending(threads, &c.addr)) {
+		if(too_many_connections(threads, &c.addr)) {
 			static volatile int64_t last;
 			char peer[INET6_ADDRSTRLEN] = "?";
 			inet_ntop(SOCKADDR_UNION_AF(&c.addr), SOCKADDR_UNION_ADDRESS(&c.addr), peer, sizeof peer);
-			if(log_allowed(&last)) dolog("rejecting %s: too many connections waiting to log in\n", peer);
+			if(log_allowed(&last)) dolog("rejecting %s: already has %d connections open (-c)\n", peer, max_per_ip);
 			close(c.fd);
 			free(curr);
 			continue;

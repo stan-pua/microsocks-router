@@ -146,10 +146,12 @@ With `-N`, TCP and UDP only go to public addresses that are not the router's own
 not on a directly attached network. The check runs on the resolved address that is
 then used. The `-D` resolver stays reachable.
 
-### Limits before login
+### Connection limits
 
-A client has 15 seconds to log in and send its request, each address can have 256
-connections waiting to log in, and a wrong password is answered after one second.
+Each client address can have 512 connections open, UDP associations included, so one
+device can't use up the proxy for everyone. This works with and without a password.
+`-c` changes the limit; `-c 0` removes it. A client has 15 seconds to log in and send
+its request, and a wrong password is answered after one second.
 
 ### DNS redirect (`-D`)
 
