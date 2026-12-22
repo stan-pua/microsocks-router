@@ -137,6 +137,20 @@ in each direction:
 Without `-t`, an association whose client disappears without closing the TCP
 control connection (sleep, network change) stays open until microsocks restarts.
 
+### Public destinations only (`-N`)
+
+Recommended on a router. Without it, clients can reach everything the router can:
+its own loopback services, its admin page and every VLAN. That includes web pages in
+a proxied browser, because a hostname can resolve to `127.0.0.1` on the router.
+With `-N`, TCP and UDP only go to public addresses that are not the router's own and
+not on a directly attached network. The check runs on the resolved address that is
+then used. The `-D` resolver stays reachable.
+
+### Limits before login
+
+A client has 15 seconds to log in and send its request, each address can have 256
+connections waiting to log in, and a wrong password is answered after one second.
+
 ### DNS redirect (`-D`)
 
 `-D resolver` sends DNS that goes through the proxy, UDP and TCP to port 53, to

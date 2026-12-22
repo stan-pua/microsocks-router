@@ -30,12 +30,18 @@
 #ifndef CONFIG_LOG
 #define CONFIG_LOG 1
 #endif
-/* Same as the TCP log in sockssrv.c: stderr through dprintf, which needs no locking. */
 static int udp_quiet;
-#define udplog(...) do { if(CONFIG_LOG && !udp_quiet) dprintf(2, __VA_ARGS__); } while(0)
+#define udplog(...) do { if(CONFIG_LOG && !udp_quiet) log_line(__VA_ARGS__); } while(0)
 
 void udp_set_quiet(int quiet) {
 	udp_quiet = quiet;
+}
+
+/* -N */
+static int public_only;
+
+void udp_set_public_only(int on) {
+	public_only = on;
 }
 
 struct udp_target {
@@ -65,7 +71,7 @@ struct udp_session {
 	int client_connected;
 	int client_fd;
 	char client_name[INET6_ADDRSTRLEN];
-	unsigned logged_targets;
+	unsigned logged_targets, logged_refused;
 	uint64_t packets_out, bytes_out, packets_back, bytes_back;
 #ifdef __linux__
 	struct mmsghdr replies[UDP_REPLY_BATCH];
@@ -370,8 +376,20 @@ static void log_target(struct udp_session *s, const union sockaddr_union *target
 	format_endpoint(target, dest, sizeof dest);
 	const char *via = redirected ? ", dns redirected to " : "";
 	const char *to = redirected ? dns_redirect_name : "";
-	if(name) udplog("client[%d] %s: udp to %s (%s)%s%s\n", s->client_fd, s->client_name, name, dest, via, to);
+	if(name) {
+		char clean[256];
+		log_name(clean, sizeof clean, name);
+		udplog("client[%d] %s: udp to %s (%s)%s%s\n", s->client_fd, s->client_name, clean, dest, via, to);
+	}
 	else udplog("client[%d] %s: udp to %s%s%s\n", s->client_fd, s->client_name, dest, via, to);
+}
+
+static void log_refused(struct udp_session *s, const union sockaddr_union *target) {
+	if(s->logged_refused >= UDP_LOGGED_TARGETS) return;
+	s->logged_refused++;
+	char dest[INET6_ADDRSTRLEN + 8];
+	format_endpoint(target, dest, sizeof dest);
+	udplog("client[%d] %s: udp to %s refused (-N)\n", s->client_fd, s->client_name, dest);
 }
 
 static int known_target(struct udp_session *s, const union sockaddr_union *addr) {
@@ -402,8 +420,14 @@ static int send_target(struct udp_session *s, union sockaddr_union *target, cons
                        const unsigned char *buf, size_t n, const union sockaddr_union *bindaddr) {
 	if(!SOCKADDR_UNION_PORT(target)) return 0;
 	/* With -D, DNS goes to the redirect resolver; the answer is labeled with the original server. */
-	int redirected = dns_redirect_set && ntohs(SOCKADDR_UNION_PORT(target)) == 53;
+	int redirected = dns_redirect_set && (ntohs(SOCKADDR_UNION_PORT(target)) == 53 ||
+	                                      same_endpoint(target, &dns_redirect));
 	union sockaddr_union *dest = redirected ? &dns_redirect : target;
+	/* Checked once per destination: a refused one never enters the table. */
+	if(public_only && !redirected && !known_target(s, target) && !is_public_destination(target)) {
+		log_refused(s, target);
+		return 0;
+	}
 	int fd = egress_socket(s, SOCKADDR_UNION_AF(dest), bindaddr);
 	if(fd < 0) return 0;
 	if(sendto(fd, buf, n, 0, (struct sockaddr *)dest, SOCKADDR_UNION_LENGTH(dest)) != (ssize_t)n)

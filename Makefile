@@ -48,8 +48,13 @@ arm:
 	mkdir -p build
 	$(ZIG) cc $(CPPFLAGS) -target arm-linux-musleabi -mcpu=$(ARM_CPU) -Os -static -pthread -Wall -Wno-unknown-pragmas -std=c99 $(SRCS) -o build/microsocks-armv7-musleabi
 
+# static-pie: load address randomization also works for the static binary.
+aarch64:
+	mkdir -p build
+	$(ZIG) cc $(CPPFLAGS) -target aarch64-linux-musl -O2 -static -pie -fPIE -fstack-protector-strong -Wl,-z,relro,-z,now -s -pthread -Wall -Wno-unknown-pragmas -std=c99 $(SRCS) -o build/microsocks-aarch64-musl
+
 arm-probe:
 	mkdir -p build
 	$(ZIG) cc -target arm-linux-musleabi -mcpu=$(ARM_CPU) -Os -static -Wall -std=c99 tests/udp_probe.c -o build/udp_probe-armv7
 
-.PHONY: all clean install test test-backpressure arm arm-probe
+.PHONY: all clean install test test-backpressure arm aarch64 arm-probe

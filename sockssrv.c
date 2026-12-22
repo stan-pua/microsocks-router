@@ -33,6 +33,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
+#include <time.h>
 #include "server.h"
 #include "sblist.h"
 #include "udp.h"
@@ -43,6 +45,11 @@
 #define FAILURE_TIMEOUT 64
 #endif
 
+/* Out of file descriptors: accept fails until one is freed, so don't spin. */
+#ifndef ACCEPT_FAILURE_TIMEOUT
+#define ACCEPT_FAILURE_TIMEOUT 20000
+#endif
+
 #ifndef MAX
 #define MAX(x, y) ((x) > (y) ? (x) : (y))
 #define MIN(x, y) ((x) < (y) ? (x) : (y))
@@ -50,8 +57,8 @@
 
 #ifndef THREAD_STACK_SIZE
 #ifdef PTHREAD_STACK_MIN
-/* UDP domain resolution needs more headroom on musl/ARM than TCP alone. */
-#define THREAD_STACK_SIZE MAX(32*1024, PTHREAD_STACK_MIN)
+/* A DNS lookup on musl 1.2.4 and later needs about 16K of stack, on top of the copy buffer. */
+#define THREAD_STACK_SIZE MAX(64*1024, PTHREAD_STACK_MIN)
 #else
 #define THREAD_STACK_SIZE 64*1024
 #endif
@@ -61,14 +68,23 @@
 #define THREAD_STACK_SIZE 64*1024
 #elif defined(__GLIBC__) || defined(__FreeBSD__) || defined(__sun__)
 #undef THREAD_STACK_SIZE
-#define THREAD_STACK_SIZE 32*1024
+#define THREAD_STACK_SIZE 64*1024
 #elif defined(__OpenBSD__) && defined(__clang__)
 #undef THREAD_STACK_SIZE
 #define THREAD_STACK_SIZE 32*1024
 #endif
 #endif
 
-static int quiet, timeout;
+/* A client must finish logging in and sending its request within this time. */
+#ifndef HANDSHAKE_TIMEOUT
+#define HANDSHAKE_TIMEOUT 15
+#endif
+/* Connections from one address that have not logged in yet. */
+#ifndef MAX_PENDING_PER_IP
+#define MAX_PENDING_PER_IP 256
+#endif
+
+static int quiet, timeout, public_only;
 static const char* auth_user;
 static const char* auth_pass;
 static sblist* auth_ips;
@@ -104,21 +120,34 @@ enum errorcode {
 struct thread {
 	pthread_t pt;
 	struct client client;
-	enum socksstate state;
+	volatile enum socksstate state;
 	volatile int  done;
+	int64_t deadline; /* for the handshake, in monotonic ms */
 };
 
 #ifndef CONFIG_LOG
 #define CONFIG_LOG 1
 #endif
 #if CONFIG_LOG
-/* we log to stderr because it's not using line buffering, i.e. malloc which would need
-   locking when called from different threads. for the same reason we use dprintf,
-   which writes directly to an fd. */
-#define dolog(...) do { if(!quiet) dprintf(2, __VA_ARGS__); } while(0)
+/* one unbuffered write to stderr per line; needs no locking. */
+#define dolog(...) do { if(!quiet) log_line(__VA_ARGS__); } while(0)
 #else
 static void dolog(const char* fmt, ...) { }
 #endif
+
+static int64_t now_ms(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* For events an outsider can trigger at will: allows one log line per 10 seconds. */
+static int log_allowed(volatile int64_t *last) {
+	int64_t now = now_ms();
+	if(*last && now - *last < 10000) return 0;
+	*last = now;
+	return 1;
+}
 
 static struct addrinfo* addr_choose(struct addrinfo* list, union sockaddr_union* bindaddr) {
 	int af = SOCKADDR_UNION_AF(bindaddr);
@@ -178,6 +207,16 @@ static int connect_socks_target(unsigned char *buf, size_t n, struct client *cli
 		/* there's no suitable errorcode in rfc1928 for dns lookup failure */
 		if(resolve(namebuf, port, &remote)) return -EC_GENERAL_FAILURE;
 		raddr = addr_choose(remote, &bind_addr);
+		/* Checked after the lookup, on the address that is then connected to, so a name
+		   can't point the proxy at this machine or the LAN. */
+		if(public_only && !is_public_destination((union sockaddr_union *)raddr->ai_addr)) {
+			char clean[256], peer[INET6_ADDRSTRLEN] = "?";
+			log_name(clean, sizeof clean, namebuf);
+			inet_ntop(SOCKADDR_UNION_AF(&client->addr), SOCKADDR_UNION_ADDRESS(&client->addr), peer, sizeof peer);
+			dolog("client[%d] %s: connection to %s:%d refused (-N)\n", client->fd, peer, clean, port);
+			freeaddrinfo(remote);
+			return -EC_NOT_ALLOWED;
+		}
 	}
 	int fd = socket(raddr->ai_family, SOCK_STREAM, 0);
 	if(fd == -1) {
@@ -212,15 +251,16 @@ static int connect_socks_target(unsigned char *buf, size_t n, struct client *cli
 
 	if(remote) freeaddrinfo(remote);
 	if(CONFIG_LOG) {
-		char clientname[256];
+		char clientname[INET6_ADDRSTRLEN] = "?", clean[256];
+		log_name(clean, sizeof clean, namebuf);
 		af = SOCKADDR_UNION_AF(&client->addr);
 		void *ipdata = SOCKADDR_UNION_ADDRESS(&client->addr);
 		inet_ntop(af, ipdata, clientname, sizeof clientname);
 		if(dns_via)
 			dolog("client[%d] %s: connected to %s:%d, dns redirected to %s\n",
-			      client->fd, clientname, namebuf, port, dns_via);
+			      client->fd, clientname, clean, port, dns_via);
 		else
-			dolog("client[%d] %s: connected to %s:%d\n", client->fd, clientname, namebuf, port);
+			dolog("client[%d] %s: connected to %s:%d\n", client->fd, clientname, clean, port);
 	}
 	return fd;
 }
@@ -288,7 +328,8 @@ static void send_error(int fd, enum errorcode ec) {
 	write(fd, buf, 10);
 }
 
-static void copyloop(int fd1, int fd2) {
+/* noinline: keeps the copy buffer off the stack while the handshake does DNS lookups. */
+static void __attribute__((noinline)) copyloop(int fd1, int fd2) {
 	struct pollfd fds[2] = {
 		[0] = {.fd = fd1, .events = POLLIN},
 		[1] = {.fd = fd2, .events = POLLIN},
@@ -345,8 +386,16 @@ static enum errorcode check_credentials(unsigned char* buf, size_t n) {
 	return EC_NOT_ALLOWED;
 }
 
-static int recv_exact(int fd, unsigned char *buf, size_t n) {
+static int recv_exact(struct thread *t, unsigned char *buf, size_t n) {
+	int fd = t->client.fd;
 	while(n) {
+		/* One deadline for the whole handshake, so sending a byte now and then doesn't extend it. */
+		int64_t remaining = t->deadline - now_ms();
+		if(remaining <= 0) return -1;
+		struct pollfd p = {.fd = fd, .events = POLLIN};
+		int ready = poll(&p, 1, remaining);
+		if(ready < 0 && errno == EINTR) continue;
+		if(ready <= 0) return -1;
 		ssize_t got = recv(fd, buf, n, 0);
 		if(got < 0 && errno == EINTR) continue;
 		if(got <= 0) return -1;
@@ -358,17 +407,16 @@ static int recv_exact(int fd, unsigned char *buf, size_t n) {
 
 /* TCP can split or combine SOCKS messages; leave application payload unread. */
 static ssize_t recv_handshake(struct thread *t, unsigned char *buf) {
-	int fd = t->client.fd;
 	size_t n = t->state == SS_3_AUTHED ? 4 : 2;
-	if(recv_exact(fd, buf, n)) return -1;
+	if(recv_exact(t, buf, n)) return -1;
 	if(t->state == SS_1_CONNECTED) {
-		if(recv_exact(fd, buf+n, buf[1])) return -1;
+		if(recv_exact(t, buf+n, buf[1])) return -1;
 		return n + buf[1];
 	}
 	if(t->state == SS_2_NEED_AUTH) {
-		if(recv_exact(fd, buf+n, buf[1]+1)) return -1;
+		if(recv_exact(t, buf+n, buf[1]+1)) return -1;
 		n += buf[1]+1;
-		if(recv_exact(fd, buf+n, buf[n-1])) return -1;
+		if(recv_exact(t, buf+n, buf[n-1])) return -1;
 		return n + buf[n-1];
 	}
 	size_t tail;
@@ -376,12 +424,12 @@ static ssize_t recv_handshake(struct thread *t, unsigned char *buf) {
 		case 1: tail = 6; break;
 		case 4: tail = 18; break;
 		case 3:
-			if(recv_exact(fd, buf+n, 1)) return -1;
+			if(recv_exact(t, buf+n, 1)) return -1;
 			tail = buf[n++] + 2;
 			break;
 		default: return n;
 	}
-	if(recv_exact(fd, buf+n, tail)) return -1;
+	if(recv_exact(t, buf+n, tail)) return -1;
 	return n + tail;
 }
 
@@ -391,6 +439,7 @@ static int handshake(struct thread *t) {
 	int ret;
 	enum authmethod am;
 	t->state = SS_1_CONNECTED;
+	t->deadline = now_ms() + HANDSHAKE_TIMEOUT * 1000;
 	while((n = recv_handshake(t, buf)) > 0) {
 		switch(t->state) {
 			case SS_1_CONNECTED:
@@ -402,6 +451,13 @@ static int handshake(struct thread *t) {
 				break;
 			case SS_2_NEED_AUTH:
 				ret = check_credentials(buf, n);
+				if(ret != EC_SUCCESS) {
+					static volatile int64_t last;
+					char peer[INET6_ADDRSTRLEN] = "?";
+					inet_ntop(SOCKADDR_UNION_AF(&t->client.addr), SOCKADDR_UNION_ADDRESS(&t->client.addr), peer, sizeof peer);
+					if(log_allowed(&last)) dolog("client[%d] %s: login failed\n", t->client.fd, peer);
+					sleep(1); /* slows down password guessing */
+				}
 				send_auth_response(t->client.fd, 1, ret);
 				if(ret != EC_SUCCESS)
 					return -1;
@@ -455,15 +511,28 @@ static void collect(sblist *threads) {
 	}
 }
 
+static int too_many_pending(sblist *threads, union sockaddr_union *addr) {
+	size_t i, pending = 0;
+	for(i=0;i<sblist_getsize(threads);i++) {
+		struct thread* thread = *((struct thread**)sblist_get(threads, i));
+		if(!thread->done && thread->state != SS_3_AUTHED && is_authed(addr, &thread->client.addr))
+			pending++;
+	}
+	return pending >= MAX_PENDING_PER_IP;
+}
+
 static int usage(void) {
 	dprintf(2,
 		"MicroSocks SOCKS5 Server\n"
 		"------------------------\n"
-		"usage: microsocks -1 -q -t timeout -i listenip -p port -U min-max -D resolver -u user -P pass -b bindaddr -w ips\n"
+		"usage: microsocks -1 -N -q -t timeout -i listenip -p port -U min-max -D resolver -u user -P pass -b bindaddr -w ips\n"
 		"-U min-max limits client-facing UDP relay ports (default: ephemeral).\n"
 		"-D resolver sends DNS that goes through the proxy (UDP and TCP to port 53) to this\n"
 		"   resolver instead of the server the client asked, e.g. -D 192.168.1.1 or -D [::1]:53.\n"
 		"   UDP answers are labeled with the server the client asked, so clients accept them.\n"
+		"-N only connects to public internet addresses. refuses this machine, private and\n"
+		"   directly attached networks, also when a hostname resolves to one.\n"
+		"   the -D resolver stays reachable.\n"
 		"all arguments are optional.\n"
 		"by default listenip is 0.0.0.0 and port 1080.\n\n"
 		"-q disables logging.\n"
@@ -495,7 +564,7 @@ int main(int argc, char** argv) {
 	const char *listenip = "0.0.0.0";
 	char *p, *q;
 	unsigned port = 1080;
-	while((ch = getopt(argc, argv, ":1qb:t:i:p:U:D:u:P:w:")) != -1) {
+	while((ch = getopt(argc, argv, ":1Nqb:t:i:p:U:D:u:P:w:")) != -1) {
 		switch(ch) {
 			case 'w': /* fall-through */
 			case '1':
@@ -518,6 +587,10 @@ int main(int argc, char** argv) {
 			case 'q':
 				quiet = 1;
 				udp_set_quiet(1);
+				break;
+			case 'N':
+				public_only = 1;
+				udp_set_public_only(1);
 				break;
 			case 'U':
 				if(udp_set_port_range(optarg)) {
@@ -582,13 +655,24 @@ int main(int argc, char** argv) {
 		struct thread *curr = malloc(sizeof (struct thread));
 		if(!curr) goto oom;
 		curr->done = 0;
+		curr->state = SS_1_CONNECTED;
 		if(server_waitclient(&s, &c)) {
-			dolog("failed to accept connection\n");
+			static volatile int64_t last;
+			if(log_allowed(&last)) dolog("failed to accept connection: %s\n", strerror(errno));
 			free(curr);
-			usleep(FAILURE_TIMEOUT);
+			usleep(ACCEPT_FAILURE_TIMEOUT);
 			continue;
 		}
 		curr->client = c;
+		if(too_many_pending(threads, &c.addr)) {
+			static volatile int64_t last;
+			char peer[INET6_ADDRSTRLEN] = "?";
+			inet_ntop(SOCKADDR_UNION_AF(&c.addr), SOCKADDR_UNION_ADDRESS(&c.addr), peer, sizeof peer);
+			if(log_allowed(&last)) dolog("rejecting %s: too many connections waiting to log in\n", peer);
+			close(c.fd);
+			free(curr);
+			continue;
+		}
 		if(!sblist_add(threads, &curr)) {
 			close(curr->client.fd);
 			free(curr);

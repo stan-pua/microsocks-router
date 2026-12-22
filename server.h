@@ -42,6 +42,16 @@ int resolve(const char *host, unsigned short port, struct addrinfo** addr);
 int resolve_sa(const char *host, unsigned short port, union sockaddr_union *res);
 int bindtoip(int fd, union sockaddr_union *bindaddr);
 
+/* Formats one log line and writes it to stderr with a single write, so lines from different
+   threads don't mix. */
+void log_line(const char *fmt, ...);
+/* Copies a client-supplied name for logging, with control and non-ASCII bytes shown as '?'. */
+void log_name(char *dst, size_t size, const char *src);
+
+/* -N: returns 1 if addr is a public internet address that is not on a network this machine is
+   directly attached to (and not one of its own addresses), 0 if it is refused. */
+int is_public_destination(const union sockaddr_union *addr);
+
 int server_waitclient(struct server *server, struct client* client);
 int server_setup(struct server *server, const char* listenip, unsigned short port);
 

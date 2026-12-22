@@ -8,7 +8,7 @@
 .Bk -words
 .Bl -tag -width microsocks
 .It Nm
-.Op Fl 1q
+.Op Fl 1Nq
 .Op Fl b Ar ip
 .Op Fl D Ar resolver
 .Op Fl i Ar addr
@@ -86,6 +86,13 @@ or
 The port defaults to 53.
 UDP answers are labeled with the server the client asked, matched by DNS
 transaction id, so clients accept them.
+.It Fl N
+Only connect to public internet addresses.
+Refuses this machine, private networks and directly attached networks, also when
+a hostname resolves to one.
+The
+.Fl D
+resolver stays reachable.
 .It Fl q
 Quiet mode: suppress logging messages.
 .It Fl U Ar min-max

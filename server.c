@@ -1,7 +1,103 @@
+#define _GNU_SOURCE
 #include "server.h"
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+void log_line(const char *fmt, ...) {
+	char buf[768];
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	if(n < 0) return;
+	if((size_t)n >= sizeof buf) {
+		n = sizeof buf - 1;
+		buf[n-1] = '\n';
+	}
+	if(write(2, buf, n) < 0) return;
+}
+
+void log_name(char *dst, size_t size, const char *src) {
+	size_t i;
+	for(i=0; i+1<size && src[i]; i++)
+		dst[i] = src[i] > 0x20 && src[i] < 0x7f ? src[i] : '?';
+	dst[i] = 0;
+}
+
+static int public_v4(uint32_t ip) {
+	static const struct { uint32_t net; unsigned char bits; } refused[] = {
+		{0x00000000, 8},  /* 0.0.0.0/8: 0.0.0.0 reaches this machine */
+		{0x0a000000, 8},  /* 10.0.0.0/8 */
+		{0x64400000, 10}, /* 100.64.0.0/10: carrier NAT, Tailscale */
+		{0x7f000000, 8},  /* 127.0.0.0/8 */
+		{0xa9fe0000, 16}, /* 169.254.0.0/16 */
+		{0xac100000, 12}, /* 172.16.0.0/12 */
+		{0xc0000000, 24}, /* 192.0.0.0/24 */
+		{0xc0a80000, 16}, /* 192.168.0.0/16 */
+		{0xc6120000, 15}, /* 198.18.0.0/15 */
+		{0xe0000000, 3},  /* 224.0.0.0/3: multicast, reserved, broadcast */
+	};
+	for(size_t i=0; i<sizeof refused/sizeof *refused; i++)
+		if(((ip ^ refused[i].net) >> (32 - refused[i].bits)) == 0) return 0;
+	return 1;
+}
+
+static int public_v6(const unsigned char *a) {
+	if((a[0] & 0xe0) != 0x20) return 0;            /* only 2000::/3 is global unicast */
+	if(a[0] == 0x20 && a[1] == 0x02) return 0;     /* 2002::/16 embeds an IPv4 address */
+	if(a[0] == 0x20 && a[1] == 0x01 && !a[2] && !a[3]) return 0; /* 2001::/32 too */
+	return 1;
+}
+
+static int same_network(const unsigned char *a, const unsigned char *b, const unsigned char *mask, size_t n) {
+	for(size_t i=0; i<n; i++) if((a[i] ^ b[i]) & mask[i]) return 0;
+	return 1;
+}
+
+int is_public_destination(const union sockaddr_union *addr) {
+	int af = SOCKADDR_UNION_AF(addr);
+	const unsigned char *ip;
+	unsigned char mapped[4];
+	size_t len = 4;
+	if(af == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&addr->v6.sin6_addr)) {
+		memcpy(mapped, &addr->v6.sin6_addr.s6_addr[12], 4);
+		ip = mapped;
+		af = AF_INET;
+	} else if(af == AF_INET || af == AF_INET6) {
+		ip = SOCKADDR_UNION_ADDRESS(addr);
+		if(af == AF_INET6) len = 16;
+	} else return 0;
+	if(af == AF_INET) {
+		uint32_t v4;
+		memcpy(&v4, ip, 4);
+		if(!public_v4(ntohl(v4))) return 0;
+	} else if(!public_v6(ip)) return 0;
+
+	/* This machine's own addresses and directly attached networks can be public too: the WAN
+	   address, and LAN devices with global IPv6 addresses. */
+	struct ifaddrs *list, *i;
+	if(getifaddrs(&list)) return 0;
+	int ok = 1;
+	for(i=list; i && ok; i=i->ifa_next) {
+		if(!i->ifa_addr || i->ifa_addr->sa_family != af) continue;
+		const union sockaddr_union *own = (const void *)i->ifa_addr, *mask = (const void *)i->ifa_netmask;
+		const unsigned char *own_ip = SOCKADDR_UNION_ADDRESS(own);
+		if(!memcmp(ip, own_ip, len)) ok = 0;
+		else if(mask) {
+			/* Some systems leave the netmask's family unset, so use the address family. */
+			const unsigned char *m = af == AF_INET ? (const void *)&mask->v4.sin_addr
+			                                       : (const void *)&mask->v6.sin6_addr;
+			if(m[0] && same_network(ip, own_ip, m, len)) ok = 0;
+		}
+	}
+	freeifaddrs(list);
+	return ok;
+}
 
 int resolve(const char *host, unsigned short port, struct addrinfo** addr) {
 	struct addrinfo hints = {
