@@ -126,7 +126,7 @@ forwarded, with the 256 most recently used endpoints retained per association.
 UDP buffers are heap-allocated to preserve the small musl thread stack.
 
 Unless `-q` is given, each association is logged when it starts (client and
-relay port), for each new destination (the first 16 per association), when it
+relay port), for each new destination (the first 64 per association), when it
 fails to start, and when it ends, with the reason and the packet and byte counts
 in each direction:
 

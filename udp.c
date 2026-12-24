@@ -24,8 +24,10 @@
 #define UDP_REPLY_BATCH 4
 #define UDP_REPLY_SLOT 1536
 #endif
-/* Log at most this many destinations per association, so a chatty client can't flood the log. */
-#define UDP_LOGGED_TARGETS 16
+/* Log at most this many destinations per association, so a chatty client can't flood the log.
+   Tailscale can probe dozens of relay servers before it talks to a peer. */
+#define UDP_LOGGED_TARGETS 64
+#define UDP_LOGGED_REFUSED 16
 
 #ifndef CONFIG_LOG
 #define CONFIG_LOG 1
@@ -385,7 +387,7 @@ static void log_target(struct udp_session *s, const union sockaddr_union *target
 }
 
 static void log_refused(struct udp_session *s, const union sockaddr_union *target) {
-	if(s->logged_refused >= UDP_LOGGED_TARGETS) return;
+	if(s->logged_refused >= UDP_LOGGED_REFUSED) return;
 	s->logged_refused++;
 	char dest[INET6_ADDRSTRLEN + 8];
 	format_endpoint(target, dest, sizeof dest);
