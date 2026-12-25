@@ -137,14 +137,25 @@ in each direction:
 Without `-t`, an association whose client disappears without closing the TCP
 control connection (sleep, network change) stays open until microsocks restarts.
 
-### Public destinations only (`-N`)
+### Protecting the router and the LAN (`-L`, `-N`)
 
-Recommended on a router. Without it, clients can reach everything the router can:
-its own loopback services, its admin page and every VLAN. That includes web pages in
-a proxied browser, because a hostname can resolve to `127.0.0.1` on the router.
-With `-N`, TCP and UDP only go to public addresses that are not the router's own and
-not on a directly attached network. The check runs on the resolved address that is
-then used. The `-D` resolver stays reachable.
+Use one of these on a router. Without them, clients can reach everything the router
+can, including services that only listen on its loopback address and trust every
+connection. That includes web pages in a proxied browser, because a hostname can
+resolve to `127.0.0.1` on the router.
+
+| Destination | none | `-L` | `-N` |
+| --- | --- | --- | --- |
+| Internet | yes | yes | yes |
+| LAN devices, other VLANs | yes | yes | no |
+| The router: loopback and all its own addresses | yes | no | no |
+
+`-L` suits a network whose devices can reach each other anyway. Use `-N` if the
+firewall keeps some networks apart: the router can reach all of them, so with `-L`
+the proxy bypasses that separation. `-N` wins if both are given.
+
+The check runs on the resolved address that is then used, for TCP and UDP. Multicast
+is always refused. The `-D` resolver stays reachable.
 
 ### Connection limits
 

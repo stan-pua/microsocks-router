@@ -6,7 +6,7 @@
 
 int udp_set_port_range(const char *range);
 void udp_set_quiet(int quiet);
-void udp_set_public_only(int on);
+void udp_set_dest_policy(enum dest_policy policy);
 int udp_set_dns_redirect(const char *spec);
 /* Returns the -D resolver as text (and copies its address), or NULL when -D is not set. */
 const char *udp_dns_redirect(union sockaddr_union *addr);

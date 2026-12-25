@@ -48,9 +48,16 @@ void log_line(const char *fmt, ...);
 /* Copies a client-supplied name for logging, with control and non-ASCII bytes shown as '?'. */
 void log_name(char *dst, size_t size, const char *src);
 
-/* -N: returns 1 if addr is a public internet address that is not on a network this machine is
-   directly attached to (and not one of its own addresses), 0 if it is refused. */
-int is_public_destination(const union sockaddr_union *addr);
+/* Which destinations clients may reach. */
+enum dest_policy {
+	DEST_ANY,
+	DEST_NOT_LOCAL, /* -L: anything but this machine */
+	DEST_PUBLIC,    /* -N: public internet addresses outside this machine's own networks */
+};
+#define DEST_FLAG(P) ((P) == DEST_PUBLIC ? "-N" : "-L")
+
+/* Returns 1 if clients may reach addr under the policy, 0 if it is refused. */
+int destination_allowed(enum dest_policy policy, const union sockaddr_union *addr);
 
 int server_waitclient(struct server *server, struct client* client);
 int server_setup(struct server *server, const char* listenip, unsigned short port);

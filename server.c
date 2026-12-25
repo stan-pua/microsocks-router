@@ -59,7 +59,25 @@ static int same_network(const unsigned char *a, const unsigned char *b, const un
 	return 1;
 }
 
-int is_public_destination(const union sockaddr_union *addr) {
+/* Addresses that reach this machine without being assigned to an interface, and multicast,
+   which programs on this machine receive too. */
+static int foreign_v4(uint32_t ip) {
+	return ip >> 24 != 0 && ip >> 24 != 127 && ip >> 29 != 7;
+}
+
+static int foreign_v6(const unsigned char *a) {
+	return a[0] != 0 && a[0] != 0xff;              /* ::/8 holds ::, ::1 and embedded IPv4 */
+}
+
+/* The network's own address (all host bits zero) is an anycast address that routers answer on. */
+static int is_anycast(const unsigned char *ip, const unsigned char *own, const unsigned char *mask) {
+	unsigned char host = 0;
+	for(size_t i=0; i<16; i++) host |= ip[i] & ~mask[i];
+	return !host && same_network(ip, own, mask, 16);
+}
+
+int destination_allowed(enum dest_policy policy, const union sockaddr_union *addr) {
+	if(policy == DEST_ANY) return 1;
 	int af = SOCKADDR_UNION_AF(addr);
 	const unsigned char *ip;
 	unsigned char mapped[4];
@@ -75,11 +93,12 @@ int is_public_destination(const union sockaddr_union *addr) {
 	if(af == AF_INET) {
 		uint32_t v4;
 		memcpy(&v4, ip, 4);
-		if(!public_v4(ntohl(v4))) return 0;
-	} else if(!public_v6(ip)) return 0;
+		v4 = ntohl(v4);
+		if(!(policy == DEST_PUBLIC ? public_v4(v4) : foreign_v4(v4))) return 0;
+	} else if(!(policy == DEST_PUBLIC ? public_v6(ip) : foreign_v6(ip))) return 0;
 
-	/* This machine's own addresses and directly attached networks can be public too: the WAN
-	   address, and LAN devices with global IPv6 addresses. */
+	/* This machine's own addresses, and with DEST_PUBLIC the networks it is attached to: the WAN
+	   address and LAN devices with global IPv6 addresses are public too. */
 	struct ifaddrs *list, *i;
 	if(getifaddrs(&list)) return 0;
 	int ok = 1;
@@ -92,7 +111,9 @@ int is_public_destination(const union sockaddr_union *addr) {
 			/* Some systems leave the netmask's family unset, so use the address family. */
 			const unsigned char *m = af == AF_INET ? (const void *)&mask->v4.sin_addr
 			                                       : (const void *)&mask->v6.sin6_addr;
-			if(m[0] && same_network(ip, own_ip, m, len)) ok = 0;
+			if(!m[0]) continue;
+			if(policy == DEST_PUBLIC ? same_network(ip, own_ip, m, len)
+			                         : af == AF_INET6 && is_anycast(ip, own_ip, m)) ok = 0;
 		}
 	}
 	freeifaddrs(list);

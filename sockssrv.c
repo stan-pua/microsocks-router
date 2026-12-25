@@ -87,7 +87,8 @@
 /* A TCP connection uses 2 descriptors, a UDP association up to 4. */
 #define WANTED_FD_LIMIT 4096
 
-static int quiet, timeout, public_only, max_per_ip = MAX_CONNECTIONS_PER_IP;
+static enum dest_policy dest_policy;
+static int quiet, timeout, max_per_ip = MAX_CONNECTIONS_PER_IP;
 static const char* auth_user;
 static const char* auth_pass;
 static sblist* auth_ips;
@@ -212,11 +213,12 @@ static int connect_socks_target(unsigned char *buf, size_t n, struct client *cli
 		raddr = addr_choose(remote, &bind_addr);
 		/* Checked after the lookup, on the address that is then connected to, so a name
 		   can't point the proxy at this machine or the LAN. */
-		if(public_only && !is_public_destination((union sockaddr_union *)raddr->ai_addr)) {
+		if(!destination_allowed(dest_policy, (union sockaddr_union *)raddr->ai_addr)) {
 			char clean[256], peer[INET6_ADDRSTRLEN] = "?";
 			log_name(clean, sizeof clean, namebuf);
 			inet_ntop(SOCKADDR_UNION_AF(&client->addr), SOCKADDR_UNION_ADDRESS(&client->addr), peer, sizeof peer);
-			dolog("client[%d] %s: connection to %s:%d refused (-N)\n", client->fd, peer, clean, port);
+			dolog("client[%d] %s: connection to %s:%d refused (%s)\n", client->fd, peer, clean, port,
+			      DEST_FLAG(dest_policy));
 			freeaddrinfo(remote);
 			return -EC_NOT_ALLOWED;
 		}
@@ -530,15 +532,17 @@ static int usage(void) {
 	dprintf(2,
 		"MicroSocks SOCKS5 Server\n"
 		"------------------------\n"
-		"usage: microsocks -1 -N -q -c max -t timeout -i listenip -p port -U min-max -D resolver -u user -P pass -b bindaddr -w ips\n"
+		"usage: microsocks -1 -L -N -q -c max -t timeout -i listenip -p port -U min-max -D resolver -u user -P pass -b bindaddr -w ips\n"
 		"-U min-max limits client-facing UDP relay ports (default: ephemeral).\n"
 		"-D resolver sends DNS that goes through the proxy (UDP and TCP to port 53) to this\n"
 		"   resolver instead of the server the client asked, e.g. -D 192.168.1.1 or -D [::1]:53.\n"
 		"   UDP answers are labeled with the server the client asked, so clients accept them.\n"
 		"-c max limits open connections per client ip (default: 512, 0: no limit).\n"
+		"-L refuses connections to this machine: loopback and all of its own addresses, also\n"
+		"   when a hostname resolves to one. everything else, the LAN included, is allowed.\n"
 		"-N only connects to public internet addresses. refuses this machine, private and\n"
-		"   directly attached networks, also when a hostname resolves to one.\n"
-		"   the -D resolver stays reachable.\n"
+		"   directly attached networks. stricter than -L and wins if both are given.\n"
+		"   with both options the -D resolver stays reachable.\n"
 		"all arguments are optional.\n"
 		"by default listenip is 0.0.0.0 and port 1080.\n\n"
 		"-q disables logging.\n"
@@ -570,7 +574,7 @@ int main(int argc, char** argv) {
 	const char *listenip = "0.0.0.0";
 	char *p, *q;
 	unsigned port = 1080;
-	while((ch = getopt(argc, argv, ":1Nqb:c:t:i:p:U:D:u:P:w:")) != -1) {
+	while((ch = getopt(argc, argv, ":1LNqb:c:t:i:p:U:D:u:P:w:")) != -1) {
 		switch(ch) {
 			case 'w': /* fall-through */
 			case '1':
@@ -594,9 +598,11 @@ int main(int argc, char** argv) {
 				quiet = 1;
 				udp_set_quiet(1);
 				break;
+			case 'L':
 			case 'N':
-				public_only = 1;
-				udp_set_public_only(1);
+				if(ch == 'N') dest_policy = DEST_PUBLIC;
+				else if(dest_policy == DEST_ANY) dest_policy = DEST_NOT_LOCAL;
+				udp_set_dest_policy(dest_policy);
 				break;
 			case 'U':
 				if(udp_set_port_range(optarg)) {

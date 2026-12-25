@@ -40,10 +40,10 @@ void udp_set_quiet(int quiet) {
 }
 
 /* -N */
-static int public_only;
+static enum dest_policy dest_policy;
 
-void udp_set_public_only(int on) {
-	public_only = on;
+void udp_set_dest_policy(enum dest_policy policy) {
+	dest_policy = policy;
 }
 
 struct udp_target {
@@ -391,7 +391,8 @@ static void log_refused(struct udp_session *s, const union sockaddr_union *targe
 	s->logged_refused++;
 	char dest[INET6_ADDRSTRLEN + 8];
 	format_endpoint(target, dest, sizeof dest);
-	udplog("client[%d] %s: udp to %s refused (-N)\n", s->client_fd, s->client_name, dest);
+	udplog("client[%d] %s: udp to %s refused (%s)\n", s->client_fd, s->client_name, dest,
+	       DEST_FLAG(dest_policy));
 }
 
 static int known_target(struct udp_session *s, const union sockaddr_union *addr) {
@@ -426,7 +427,7 @@ static int send_target(struct udp_session *s, union sockaddr_union *target, cons
 	                                      same_endpoint(target, &dns_redirect));
 	union sockaddr_union *dest = redirected ? &dns_redirect : target;
 	/* Checked once per destination: a refused one never enters the table. */
-	if(public_only && !redirected && !known_target(s, target) && !is_public_destination(target)) {
+	if(dest_policy && !redirected && !known_target(s, target) && !destination_allowed(dest_policy, target)) {
 		log_refused(s, target);
 		return 0;
 	}
