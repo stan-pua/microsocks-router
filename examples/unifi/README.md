@@ -92,8 +92,10 @@ Then, on the gateway:
     /data/on_boot.d/10-microsocks.sh
 
 This drops open connections. `systemctl restart microsocks` is not enough: it starts the
-old copy again. A firmware update can remove udm-boot; if `systemctl status udm-boot`
-doesn't find it afterwards, install it again. The files in `/data` normally stay.
+old copy again.
+
+UniFi OS updates keep udm-boot and the files in `/data`, so microsocks starts again by
+itself after one.
 
 Uninstall
 ---------
