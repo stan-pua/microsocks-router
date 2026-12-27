@@ -2,7 +2,8 @@ MicroSocks Router - lightweight TCP/UDP SOCKS5 server.
 ====================================================
 
 Router-focused fork of [rofl0r/microsocks](https://github.com/rofl0r/microsocks),
-with UDP ASSOCIATE and compact static ARMv7 builds. The upstream MIT license and
+with UDP ASSOCIATE and compact static ARMv7 and 64-bit ARM (aarch64) builds. To run it
+on a UniFi gateway, see [examples/unifi](examples/unifi/README.md). The upstream MIT license and
 copyright notice are preserved in [COPYING](COPYING).
 
 a SOCKS5 service that you can run on your remote boxes to tunnel connections
@@ -48,9 +49,13 @@ compilation/installation
     make && sudo make install
 
 GitHub Actions builds on every push and can also be started manually from
-**Actions → Build → Run workflow**. Successful runs publish the
-`microsocks-router-armv7-musleabi` artifact: a stripped static ARMv7 soft-float
-executable and `SHA256SUMS`. After downloading and extracting it, verify with
+**Actions → Build → Run workflow**. Successful runs publish two artifacts:
+
+- `microsocks-router-armv7-musleabi`: a stripped static ARMv7 soft-float executable
+- `microsocks-router-aarch64-musl`: a stripped static 64-bit ARM executable and the
+  UniFi boot script
+
+Each has a `SHA256SUMS` file. After downloading and extracting one, verify it with
 `sha256sum --check SHA256SUMS`. Build tools are pinned to Zig 0.13.0; GitHub Actions
 are pinned to commit hashes.
 
@@ -63,7 +68,7 @@ prefix: do so in config.mak:
 command line options
 --------------------
 
-    microsocks -1 -q -t timeout -i listenip -p port -U min-max -u user -P passw -b bindaddr -w wl
+    microsocks -1 -L -N -q -c max -t timeout -i listenip -p port -U min-max -D resolver -u user -P passw -b bindaddr -w wl
 
 ```
 all arguments are optional.
@@ -83,6 +88,7 @@ by default listenip is 0.0.0.0 and port 1080.
    this is handy for programs like firefox that don't support
    user/pass auth. for it to work you'd basically make one connection
    with another program that supports it, and then you can use firefox too.
+-U, -D, -L, -N and -c are described under "Router / Mihomo" below.
 ```
 
 for example, authenticate once using curl:
@@ -193,7 +199,8 @@ For a static ARMv7 binary, use a musl cross-compiler (adjust its name to your SD
 This soft-float build does not require an FPU or a particular dynamic loader.
 For a hard-float SDK, use `arm-linux-musleabihf-gcc` and its matching CPU/FPU flags.
 Alternatively, with Zig 0.13.0 installed, `make arm` creates
-`build/microsocks-armv7-musleabi`, a static ARMv7 soft-float executable.
+`build/microsocks-armv7-musleabi`, a static ARMv7 soft-float executable, and
+`make aarch64` creates `build/microsocks-aarch64-musl` for 64-bit ARM.
 See [tests/router-results.md](tests/router-results.md) for real-router validation
 and benchmark commands. `make arm-probe` builds its test helper (loopback by default).
 The [CPU profiling report](tests/router-profile.md) explains the loopback
@@ -219,6 +226,7 @@ process using an isolated temporary config. Without `MIHOMO_BIN`, those two
 tests are skipped. To test a cross-built static binary with QEMU:
 
     MICROSOCKS_RUNNER=qemu-arm-static python3 tests/test_socks.py build/microsocks-armv7-musleabi
+    MICROSOCKS_RUNNER=qemu-aarch64-static python3 tests/test_socks.py build/microsocks-aarch64-musl
 
 `make test-backpressure` runs three focused tests with forced partial sends and
 `EAGAIN`; its fault injector is never linked into the regular executable.
