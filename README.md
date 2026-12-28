@@ -88,7 +88,7 @@ by default listenip is 0.0.0.0 and port 1080.
    this is handy for programs like firefox that don't support
    user/pass auth. for it to work you'd basically make one connection
    with another program that supports it, and then you can use firefox too.
--U, -D, -L, -N and -c are described under "Router / Mihomo" below.
+-U, -D, -L, -N and -c are described under "Running on a router" below.
 ```
 
 for example, authenticate once using curl:
@@ -103,16 +103,15 @@ Supported SOCKS5 Features
 - TCP CONNECT and UDP ASSOCIATE
 - UDP fragmentation is not supported; packets with nonzero FRAG are dropped
 
-Router / Mihomo
----------------
+Running on a router
+-------------------
 
 Run the server on the router (TCP and UDP are enabled together):
 
     ./microsocks -i 0.0.0.0 -p 1080 -u router -P 'change-me'
 
-Use a SOCKS5 node with `udp: true` in Mihomo; see [examples/mihomo.yaml](examples/mihomo.yaml).
-Replace the router address and credentials in the example. No extra runtime
-dependencies are required beyond libc and pthreads.
+No extra runtime dependencies are required beyond libc and pthreads. For UniFi
+gateways, there is a [boot script and guide](examples/unifi/README.md).
 
 Each UDP association gets a UDP port on the same local IP as its TCP control
 connection. By default the OS chooses an ephemeral port. Use `-U 50181-50380`
@@ -191,6 +190,8 @@ to the resolver directly. Log lines show the redirect:
 All traffic to port 53 is treated as DNS, including DNS over TCP. DNS over TLS
 (853) and DNS over HTTPS (443) are not affected.
 
+### Static ARM binaries
+
 For a static ARMv7 binary, use a musl cross-compiler (adjust its name to your SDK):
 
     make clean
@@ -211,6 +212,14 @@ See [direct iperf3 and SOCKS TCP results](tests/router-iperf.md) for two-endpoin
 link measurements and the correction to the earlier UDP echo interpretation.
 The [UDP backpressure report](tests/router-udp-optimization.md) has the latest
 ARM artifact, actual UDP receiver measurements and reproduction commands.
+
+Connecting with Mihomo
+----------------------
+
+[Mihomo](https://github.com/MetaCubeX/mihomo) (formerly Clash.Meta) is a client that
+sends traffic to proxies by rule. Use a SOCKS5 node with `udp: true`; see
+[examples/mihomo.yaml](examples/mihomo.yaml). Replace the router address and
+credentials in the example.
 
 Tests
 -----
@@ -234,9 +243,9 @@ tests are skipped. To test a cross-built static binary with QEMU:
 Troubleshooting
 ---------------
 
-The default thread stack is at least 32 KB, including on musl/ARM, to leave
-room for DNS resolution during UDP forwarding. If you experience segfaults,
-try a larger stack, for example `make clean && make CPPFLAGS=-DTHREAD_STACK_SIZE=65536`.
+The default thread stack is 64 KB, including on musl/ARM (32 KB on OpenBSD), to leave
+room for DNS lookups. If you experience segfaults, try a larger stack, for example
+`make clean && make CPPFLAGS=-DTHREAD_STACK_SIZE=131072`.
 
 if this fixes your issue please file a pull request.
 
