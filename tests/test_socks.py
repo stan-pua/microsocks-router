@@ -549,6 +549,52 @@ class SocksTests(unittest.TestCase):
         self.assertEqual(reply(control)[0], 0)
         self.assertEqual(receive(control, len(payload)), payload)
 
+    def tcp_pair(self, proxy=None):
+        """A client connected through the proxy, and the server's end of that connection."""
+        proxy = proxy or self.proxy
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.settimeout(2)
+            client = self.resource(proxy.connect())
+            client.sendall(b"\x05\x01\x00" + address(*listener.getsockname()))
+            self.assertEqual(reply(client)[0], 0)
+            server = self.resource(listener.accept()[0])
+        server.settimeout(2)
+        return client, server
+
+    def test_tcp_reply_after_client_finished_sending(self):
+        client, server = self.tcp_pair()
+        client.sendall(b"request")
+        client.shutdown(socket.SHUT_WR)
+        self.assertEqual(receive(server, 7), b"request")
+        self.assertEqual(server.recv(1), b"")
+        time.sleep(0.1)
+        payload = os.urandom(300000)
+        sender = threading.Thread(target=lambda: (server.sendall(payload), server.close()))
+        sender.start()
+        self.assertEqual(receive(client, len(payload)), payload)
+        self.assertEqual(client.recv(1), b"")
+        sender.join()
+
+    def test_tcp_upload_after_server_finished_sending(self):
+        client, server = self.tcp_pair()
+        server.sendall(b"hello")
+        server.shutdown(socket.SHUT_WR)
+        self.assertEqual(receive(client, 5), b"hello")
+        self.assertEqual(client.recv(1), b"")
+        client.sendall(b"upload")
+        self.assertEqual(receive(server, 6), b"upload")
+        client.close()
+        self.assertEqual(server.recv(1), b"")
+
+    def test_tcp_reset_after_half_close(self):
+        client, server = self.tcp_pair()
+        client.shutdown(socket.SHUT_WR)
+        self.assertEqual(server.recv(1), b"")
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        client.close()
+        with contextlib.suppress(ConnectionResetError):
+            self.assertEqual(server.recv(1), b"")
+
     def test_unsupported_command_and_address(self):
         for command, atyp, status in ((2, 1, 7), (3, 2, 8)):
             control = self.resource(self.proxy.connect())

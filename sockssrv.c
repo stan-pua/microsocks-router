@@ -31,10 +31,12 @@
 #include <signal.h>
 #include <poll.h>
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
 #include <time.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include "server.h"
 #include "sblist.h"
@@ -333,15 +335,42 @@ static void send_error(int fd, enum errorcode ec) {
 	write(fd, buf, 10);
 }
 
+/* Once one side has finished sending, give up after this many seconds without data from the other,
+   even without -t: a client that is gone for good looks the same as one that waits for a reply. */
+#ifndef HALF_CLOSED_TIMEOUT
+#define HALF_CLOSED_TIMEOUT 120
+#endif
+
+/* Pass data on as it arrives. The kernel would hold back a small packet until the one before it is
+   acknowledged, which delays interactive traffic. Failure only costs speed. */
+static void set_nodelay(int fd) {
+	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &(int){1}, sizeof(int));
+}
+
+/* In a bulk transfer, let the kernel join chunks into full packets again. Only when more data is
+   already waiting to be read, so nothing is held back for data that may not come. */
+static int more_flag(int fd, int buffer_full) {
+#ifdef MSG_MORE
+	int waiting = 0;
+	if(buffer_full && !ioctl(fd, FIONREAD, &waiting) && waiting > 0) return MSG_MORE;
+#endif
+	(void)fd; (void)buffer_full;
+	return 0;
+}
+
 /* noinline: keeps the copy buffer off the stack while the handshake does DNS lookups. */
 static void __attribute__((noinline)) copyloop(int fd1, int fd2) {
 	struct pollfd fds[2] = {
 		[0] = {.fd = fd1, .events = POLLIN},
 		[1] = {.fd = fd2, .events = POLLIN},
 	};
+	int idle = timeout;
+
+	set_nodelay(fd1);
+	set_nodelay(fd2);
 
 	while(1) {
-		switch(poll(fds, 2, timeout ? timeout*1000 : -1)) {
+		switch(poll(fds, 2, idle ? idle*1000 : -1)) {
 			case 0:
 				return;
 			case -1:
@@ -354,16 +383,25 @@ static void __attribute__((noinline)) copyloop(int fd1, int fd2) {
 		   TCP FIN can arrive together with buffered data. */
 		if(!(fds[0].revents & POLLIN) && !(fds[1].revents & POLLIN))
 			return;
-		int infd = (fds[0].revents & POLLIN) ? fd1 : fd2;
-		int outfd = infd == fd2 ? fd1 : fd2;
+		int in = !(fds[0].revents & POLLIN);
+		int infd = fds[in].fd, outfd = fds[!in].fd;
 		/* since the biggest stack consumer in the entire code is
 		   libc's getaddrinfo(), we can safely use at least half the
 		   available stacksize to improve throughput. */
 		char buf[MIN(16*1024, THREAD_STACK_SIZE/2)];
 		ssize_t sent = 0, n = read(infd, buf, sizeof buf);
-		if(n <= 0) return;
+		if(n < 0) return;
+		if(n == 0) {
+			/* This side is done sending. Pass that on, and keep going until the other side is
+			   done too: its reply may still be on the way. */
+			fds[in].events = 0;
+			if(!fds[!in].events || shutdown(outfd, SHUT_WR)) return;
+			if(!idle || idle > HALF_CLOSED_TIMEOUT) idle = HALF_CLOSED_TIMEOUT;
+			continue;
+		}
+		int flags = more_flag(infd, n == sizeof buf);
 		while(sent < n) {
-			ssize_t m = write(outfd, buf+sent, n-sent);
+			ssize_t m = send(outfd, buf+sent, n-sent, flags);
 			if(m < 0) {
 				if(errno == EINTR)
 					continue;
